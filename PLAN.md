@@ -652,9 +652,14 @@ The rule, so it isn't arbitrary: **`Quit MyTaskbar` appears only in menus that d
 | Quit MyTaskbar | `NSApp.terminate(nil)` |
 
 **Why every menu and not just empty space (user request, 2026-08-09).** v1 of §9 put these on "right-click
-empty bar space" only. **Measured: with 24 windows on the 3200 px display the slot width is 133 px and the bar
-is fully packed — there is no empty space, so that menu is unreachable on the machine this is being built
-for.** An entry point that only exists when the user happens to have few windows open is not an entry point.
+empty bar space" only, and the packed main display has none: 21–24 windows fill 3200 pt to within a 4 pt sliver.
+An entry point that exists only when the user happens to have few windows open is not an entry point.
+
+*Correction from live verification: the non-window menu is **not** unreachable machine-wide, only on the packed
+display. Display 30's 1920 pt bar carries 4 items at a 180 pt slot, leaving ~1190 pt of genuine empty space, and
+the menu was opened there and read: `Restart MyTaskbar` / `Quit MyTaskbar`. So finding 83's fix is confirmed on
+the real menu rather than only on the pure function — and the earlier "unreachable" note overstated a
+display-specific fact as a machine-wide one.*
 They also live on the `NSStatusItem` menu, which is always reachable, but the bar is where the user looked.
 
 **Restart mechanics (84 — the wait loop removes a decision rather than settling it):**
@@ -930,7 +935,19 @@ being asked for.
 | Normal | flat background, regular label | default |
 | **Minimized** | dimmed label (~60 %) + icon fade, **no fill** | `isMinimized`, already in the model |
 | **Hidden (⌘H)** | identical treatment to Minimized | `app.isHidden`, on `BarItem` |
-| **Hover** | subtle background lift | `NSTrackingArea` — event-driven, no timer. Verified: `updateTrackingAreas()` **does** fire for a borderless non-activating panel's content view. |
+| **Hover** | subtle background change | `NSTrackingArea` — event-driven, no timer. Verified live: `updateTrackingAreas()` **does** fire for a borderless non-activating panel's content view, and enter/exit both work (mean luminance 85.6 → 70.0 → 85.6). |
+
+**⚠️ Open question — hover reads as *recessed*, not *lifted*.** Measured: the hovered chip is **darker** than a
+normal one (70.0 vs 85.6 in dark mode), because dark-aqua `unemphasizedSelectedContentBackgroundColor` sits *below*
+`controlColor`. The spec said "subtle background **lift**", so this is a direction mismatch — and it is the same
+*direction* class as the minimized-fill inversion, though not the same cause: this is a legitimate semantic colour
+used as specified, not an alpha applied to one. In XP terms, darker reads as *pressed* rather than *hovered*.
+Deliberately **not fixed** pending the user's preference, since it is visible, distinct, and arguably fine — it
+identifies the item under the cursor either way.
+
+*Test-harness note: a single jump `mouseMoved` from far away does **not** trigger hover; the cursor must be walked
+in incrementally. That is a WindowServer/tracking-area quirk, not a product defect — a real hand always moves
+incrementally.*
 
 **⚠️ Semantic colours are not sufficient as a rule — never apply an alpha to one.** Dark-aqua semantic colours are
 routinely **white at low alpha** (measured: `controlColor` resolves to white at ~0.25 α), so
@@ -1020,7 +1037,10 @@ point: an app the user positioned must not move because its AX element was repla
 ### Persistence keyed by bundle identifier, never pid
 
 Pids change on every launch, so the stored order is a list of **bundle identifiers** in `UserDefaults`. An app
-not in the list sorts after those that are, by first-seen. Consequence to accept: a user-ordered app that quits
+not in the list sorts after those that are, ~~by first-seen~~ — **corrected by finding 104: by arrival order on
+the bar in question.** §11g made the rendered tail per-display, and this sentence is also the arithmetic a drop
+edits, so leaving it as "by first-seen" both misdescribes the bar and forbids the correct drop. See §11i.
+Consequence to accept: a user-ordered app that quits
 and relaunches returns **to its chosen slot**, which is the desired behaviour and also incidentally immunises it
 against findings 82/89/92.
 
@@ -1276,6 +1296,139 @@ When the screen is next unlocked, **check the fullscreen gate first.** Its failu
 merely wrong, it is newly written, and the natural setup — a screen locked for hours, then unlocked into whatever was
 already open — is precisely the state most likely to have a fullscreen window sitting there. **If a video gets
 shortened, stop and fix before looking at anything else on the list.**
+
+## 11g. Finding 103 — a window dragged to another display lands FIRST on that bar, not last
+
+**User-reported:** *"If I drag a window between displays, item should appear as last item of the taskbar, so it
+doesn't change order, now it appears first. When I return window to its original display now, it works correct →
+item appears at its previous position."*
+
+**It was in my own verification output and I read past it.** Testing finding 93, I moved a Finder window to display 30
+and got `[30: Finder×1 ChatGPT×1 DataGrip×1 TextEdit×1]` — Finder **first**, ahead of three windows already there. I
+checked that the item *moved* and never checked *where*, then reported the fix verified. Confirming the presence of a
+thing is not confirming its correctness.
+
+**Cause.** `orderKey` is `(pinRank, app?.seq ?? 0)` and `AppWindowGroup.seq` is a **global** first-seen number, minted
+once when the app is first discovered *anywhere*. So every bar sorts by the same global sequence:
+- **Arriving on a new display:** the app carries its original seq, low for anything present at cold start, so it lands
+  at the **front** — and the longer-established the app, the further forward.
+- **Returning to its original display:** its seq relative to that bar never changed, so it drops back into its old
+  slot. Also exactly what the user reports, and it is the behaviour they want.
+
+I5 said "monotonic first-seen sequence assigned at discovery" and nobody asked **first seen *where***. With one display
+the question does not exist; with three it is the whole bug.
+
+**Fix:** order each bar by a **per-display arrival sequence** for unpinned apps —
+`[DisplayNumber: [pid_t: UInt64]]`, minted from the same `nextSeq` counter the first time an app gets a window
+attributed to that display, **retained when the app leaves**, cleared on `.appTerminated` (same lifecycle as the
+window-seq ledger, same retention rule as dead pins). `orderKey` becomes
+`(pinRank, perDisplaySeq[display][pid])`; `bars()` already knows the display, since it groups by display before
+sorting.
+
+Both halves of the report then follow **by construction**: a new display has no entry, so it mints a fresh high number
+and the app lands **last**; the original display still holds the old entry, so returning restores the previous
+position — the behaviour the user already likes is preserved rather than re-derived.
+
+### Three corrections, all found by implementing it
+
+**1. Only a *further* display draws a fresh number. As first written, this section was a REGRESSION.** The sort key
+reads as though every arrival draws. It must not: a window minimized since before launch is never tagged, yet
+`displayID(for:)` has **already** placed its app on a bar at its first-seen position. Treating its eventual tag as an
+arrival draws a high number and sends the app to the **end of a bar it was already on** — I5's own forbidden symptom.
+So an app's **first** placement stores its own discovery `seq`; only reaching a *second* display draws. Both branches
+read the same clock, so they stay comparable. *(The implementing agent wrote the test first and watched the
+literal version fail it.)*
+
+**2. The fallback is load-bearing and must be `app.seq`, never a sentinel.** The per-display lookup is not total: two
+reachable paths put a window on a display no snapshot ever named (§3.1's cold-start minimized default, finding 27's
+unplug reroute). A constant fallback **ties** every never-tagged app, and Swift's sort is unstable — finding 62
+arriving through the one branch with no arrival to sort by. This is also why "the same `nextSeq` counter" matters
+beyond tidiness: it makes arrival and discovery numbers mutually unique, so a two-source key cannot collide.
+
+**3. "Cold start is unaffected" is FALSE in one shape and cannot be made true.** It holds for any app whose windows
+all live on one display — every app on a single-display machine. It fails for an app reaching a **second** display
+*within* the cold-start pass: on that bar it now sorts by when it got there. Asserted rather than hidden. No fix short
+of inventing a privileged "first pass", and the new answer is this feature's own direction — the user's reported
+symptom in the shape that fits inside one pass.
+
+*(Also: `bars()` "already knows the display", but `mapValues` does not hand the key to its closure, so the call site
+needed restructuring into a keyed loop.)*
+
+**The trap, and it is finding 92 exactly.** Minting happens while iterating newly-tagged windows, and
+`onScreenSnapshot` iterates `windows.keys` — **hash order**. Two apps arriving on a display in one snapshot would get
+per-display seqs in hash order, making bar order non-deterministic between runs. That is 92 verbatim
+(`rediscoverAll` iterating `Array(tracked.keys)`), and amended I5 already names the rule: *any code iterating apps
+while discovering them is defining bar order.* **Mint in a deterministic order** — sorting newly-tagged windows by
+their existing window `seq` is the cheapest order that is already meaningful. The probe needs 92's shape too: two apps
+arriving in one snapshot, asserting a **specific** order rather than merely a stable one, or a naive `.sorted()` passes.
+
+**Pins stay global** — a pinned app is pinned everywhere, the pin rank dominates the key, and per-display sequence
+orders only the unpinned tail. Stated because "make ordering per-display" reads as though it should apply to pins too.
+**Not extended to windows within a group**: a group on the destination display normally holds the single dragged
+window, so the within-group sort has nothing to decide.
+
+## 11i. Finding 104 — the drop edited a list the user was not looking at
+
+**Neither §11b nor §11g is wrong on its own; their junction was.** §11b computes a drop against
+`appOrder + unpinnedBundleIDs()`, and that tail sorted by the **global** `app.seq` — its own wording, correct
+at the time. §11g then made the *rendered* unpinned tail per-display **arrival** order. On any bar an app had
+arrived on, the two lists differ, and the drop was editing the one nobody could see.
+
+Bar 30 draws `[ChatGPT, DataGrip, Finder]`; global first-seen reads `[Finder, ChatGPT, DataGrip]`. Drag DataGrip
+onto Finder's right half, wanting `[ChatGPT, Finder, DataGrip]`: you get `[Finder, DataGrip, ChatGPT]` stored and
+drawn. **Two apps the user never touched moved, and the dragged app is not where they dropped it** — in the one
+feature whose entire purpose is putting things where they want them.
+
+**Invariant, in these words: the list a drop edits must be the list its own bar renders.** The fix threads the
+drop's display into `appOrder(moving:onto:after:on:)` and orders the tail with the **shared `orderKey`** —
+reused, not re-derived, because *two copies of an ordering rule is what produced this defect.* Apps with nothing
+on that bar interleave by the same key's `app.seq` fallback and are carried through untouched, so restricted to
+the apps the bar shows, the list *is* that bar.
+
+**The display is a required parameter, and that is the substitute for a probe.** `BarController` learns which
+bar a gesture came from only from the per-panel closure `place()` installs, which needs real `NSScreen`s — so
+that wiring is not test-reachable, exactly as §11b records for `mouseDown/Dragged/Up`. A defaulted `on:` would
+leave the defect one forgotten argument away with nothing to catch it; a required one does not compile.
+
+**Accepted, and it is not new: a drop still globalises.** The stored order is one global list (§11b) while
+arrival order is per bar (§11g), so the first drag on any bar pins every app in *that* bar's order, which then
+overrides another bar's arrival tail. That was true before this fix too — the drop merely pinned everything in
+global order instead. What changed is which bar pays: the one the user is dragging on now does exactly what they
+asked. Per-bar stored order would be the only way to remove it, and §11g rejects that outright ("pins stay
+global").
+
+## 11h. Two heuristics from repeated defects, not new invariants
+
+**A decision computed from state the action itself mutates will oscillate. Derive it from the gesture's own input.**
+Hit twice in two rounds: §11b's drop side derived from "where the dragged app currently sits" (flips the instant a step
+lands, so 1 pt of jitter flickers the bar forever), and auto-resize re-triggering on the geometry it just wrote. Both
+fixed the same way — the cursor against the group's span; the observed geometry as a keyed pair. A third feature will
+hit it.
+
+**The same family, one step out: a decision computed from GLOBAL state where the gesture had a CONTEXT.** Finding 104
+is this shape — the drop derived its input list from global model order instead of from *which bar the gesture happened
+on*. Also hit twice now (finding 103 was the bar's own sort having no display; 104 was the drop's). So a third feature
+will hit the wrong-context shape too. **Ask of any gesture: what does it know that the model doesn't?** — and pass
+that, rather than looking it up globally afterwards.
+
+**Change what a rule MEANS and you must enumerate that rule's readers.** §11g rewrote the ordering rule, reasoned
+carefully about `orderKey` and the mint loop, and never asked what *else* consumed the concept. There was exactly one
+other consumer and it was the whole of M4. Its own text even said *"`bars()` already knows the display"* and stopped
+there. The mechanical check: **grep every caller of the concept, not of the function.** (Third instance of this
+family, after findings 58 and 95 — see §11f's symbol rule, which was about a symbol; this is about a *meaning*.)
+
+**And a plan sentence can BE the defect.** §11b's *"an app not in the list sorts after those that are, by first-seen"*
+is simultaneously a description of what the bar draws and a specification of the arithmetic a drop performs. §11g
+changed the first and left the second, so the sentence became false about the bar while still instructing the drop —
+which means a future agent reading it would "fix" correct code back into the bug. **Prose that describes two things at
+once cannot be half-updated.**
+
+**Prose stops correct code being deleted; it does not stop incorrect code being written.** Demonstrated: an agent read
+§11e's warning that a seed emitted before the discoveries *"compiles, passes review, and is a silent no-op"* — and then
+wrote exactly that. Its own tests caught it. So keep comments that defend working code from a future simplifier
+(`reapDeadWindows`' "absence alone must never remove; the probe is the whole authorisation"), and where a trap is
+known, **spend the effort on the probe instead of the paragraph** — `mutate103` probe 13 is worth more than §11e and
+cost about the same.
 
 ## 12. Record
 

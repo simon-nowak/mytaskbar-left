@@ -1294,7 +1294,7 @@ final class WindowCoordinatorTests: XCTestCase {
             barApps(coordinator).map(\.name), ["Bea", "Ada"],
             "…and it is still Bea-first, now because the user said so rather than by accident")
         XCTAssertEqual(
-            coordinator.model.appOrder(moving: 101, onto: 102, after: false),
+            coordinator.model.appOrder(moving: 101, onto: 102, after: false, on: 1),
             ["com.test.ada", "com.test.bea"],
             "the app is pinnable once the identifier lands")
     }

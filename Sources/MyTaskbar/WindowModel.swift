@@ -134,6 +134,27 @@ struct WindowModel: Equatable {
     /// if that is ever measured.
     private var windowSeqs: [pid_t: [WindowNumber: UInt64]] = [:]
 
+    /// §11g / finding 103 — **the per-display arrival ledger, and it is what `orderKey`'s second
+    /// component actually is.** `AppWindowGroup.seq` answers "when was this app first seen
+    /// *anywhere*", and nobody asked first seen **where** until there were three displays: an app
+    /// present at cold start carries a low number onto every display it is ever dragged to, so it
+    /// landed at the **front** of a bar it had just arrived on.
+    ///
+    /// Minted from the same `nextSeq` counter the first time an app gets a window attributed to that
+    /// display. Both halves of the user's report then hold by construction: a display with no entry
+    /// mints a fresh, higher number, so an arriving app is **last**; the display the app came from
+    /// keeps its entry, so returning restores the **previous** slot.
+    ///
+    /// **One counter for every order value is load-bearing, not tidiness.** `orderKey` falls back to
+    /// the app's global `seq` for a display this app has never been tagged on, and because both
+    /// values are draws from `nextSeq` no two apps can ever hold the *same* number — a tie would be
+    /// finding 62's reshuffle (Swift's sort is not stable) arriving through the fallback.
+    ///
+    /// Retained when the app leaves a display, cleared **only** on `.appTerminated` — the same
+    /// lifecycle as `windowSeqs` above and the same retention rule as a stored pin, and for the same
+    /// reason in all three: a pid stops meaning that app there and nowhere else.
+    private var displaySeqs: [DisplayNumber: [pid_t: UInt64]] = [:]
+
     /// M3 (§11a). **One `Optional` for the whole model, never a flag per window.** "Exactly one
     /// item in the whole bar is Focused" is then true by construction — not one per app, not one
     /// per display, and not something every mutation has to remember to clear on the previous
@@ -267,18 +288,51 @@ struct WindowModel: Equatable {
             // replacement for them: those guards stop the spurious `.appTerminated` **event**,
             // which is a window-loss (I1), and by the time one is emitted the ledger is gone too.
             windowSeqs.removeValue(forKey: pid)
+            // §11g: the per-display ledger's one and only clear, for the same reason and on the same
+            // event as the line above it.
+            displaySeqs = displaySeqs.mapValues { $0.filter { $0.key != pid } }
 
         case let .onScreenSnapshot(tags):
             let byWid = Dictionary(tags.map { ($0.wid, $0.displayID) }, uniquingKeysWith: { a, _ in a })
-            for wid in windows.keys {
-                if let displayID = byWid[wid] {
-                    windows[wid]?.isOnScreen = true
-                    windows[wid]?.lastSeenDisplayID = displayID
+            // invariant I1: off the on-screen list means minimized, app-hidden, on another Space, or
+            // closing. All four keep their model entry and their cached display — only the flag drops,
+            // and the loop below puts it back for everything the snapshot did list.
+            for wid in windows.keys { windows[wid]?.isOnScreen = false }
+            // §11g / finding 103, and **finding 92 verbatim if this order is left to chance.** This
+            // loop mints per-display arrival numbers, so *it defines bar order* — I5's rule is that
+            // any code iterating apps while discovering them is making an ordering decision, never an
+            // implementation detail. `windows.keys` is hash order, seeded per process, and `tags` is
+            // `CGWindowList`'s front-to-back z-order, which I5 forbids outright. Window `seq` is the
+            // order these windows were discovered in, i.e. the order the bar already draws them in,
+            // so it is both deterministic and already meaningful. One sort per pass over the
+            // on-screen set, next to a `CGWindowList` read and an AX walk.
+            let arrivals: [(seq: UInt64, wid: WindowNumber, pid: pid_t, display: DisplayNumber)] =
+                windows.values
+                    .compactMap { w in
+                        byWid[w.wid].map { (seq: w.seq, wid: w.wid, pid: w.pid, display: $0) }
+                    }
+                    .sorted { $0.seq < $1.seq }
+            for a in arrivals {
+                windows[a.wid]?.isOnScreen = true
+                windows[a.wid]?.lastSeenDisplayID = a.display
+                guard displaySeqs[a.display]?[a.pid] == nil else { continue }
+                // **An app's first placement is its discovery, not an arrival**, so it keeps the
+                // number it already has. §11g does not say this and it is not decoration: a window
+                // minimized since before launch is never tagged, yet `displayID(for:)` has already
+                // put its app on a bar at its first-seen position (§3.1) — so drawing a fresh, high
+                // number the moment the user restores it would send the app to the end of a bar it
+                // was already sitting on. That is I5's "must not jump along the bar", through a new
+                // door. Only reaching a **further** display is an arrival, and an arrival draws.
+                //
+                // Both branches are the same clock, which is why they are comparable: `seq` is
+                // "when this app was discovered", a draw is "now". Neither can collide with the
+                // other, so §11g's no-ties property is untouched.
+                if let discovered = apps[a.pid]?.seq,
+                   !displaySeqs.contains(where: { $0.value[a.pid] != nil }) {
+                    displaySeqs[a.display, default: [:]][a.pid] = discovered
                 } else {
-                    // invariant I1: off the on-screen list means minimized, app-hidden, on
-                    // another Space, or closing. All four keep their model entry and their
-                    // cached display.
-                    windows[wid]?.isOnScreen = false
+                    displaySeqs[a.display, default: [:]][a.pid] = nextSeq
+                    nextSeq += 1
                 }
             }
 
@@ -385,8 +439,11 @@ struct WindowModel: Equatable {
         // Built once for the whole call rather than per comparison: the sort below asks for it
         // O(n log n) times.
         let ranks = appOrderRanks()
-        return grouped.mapValues { byPid in
-            byPid.compactMap { pid, ws -> BarApp? in
+        // §11g: keyed by display rather than `mapValues`, because the sort key now needs the display
+        // it is sorting — an app's position is a fact about *this* bar, not about the app.
+        var byDisplay: [DisplayNumber: [BarApp]] = [:]
+        for (display, byPid) in grouped {
+            byDisplay[display] = byPid.compactMap { pid, ws -> BarApp? in
                 guard let app = apps[pid] else { return nil }
                 return BarApp(
                     pid: pid,
@@ -402,10 +459,11 @@ struct WindowModel: Equatable {
                     }
                 )
             }
-            // invariant I5, as amended by §11b: **the user's order where one exists, first-seen
-            // order otherwise** — never `CGWindowList`'s front-to-back z-order.
-            .sorted { orderKey($0.pid, ranks) < orderKey($1.pid, ranks) }
+            // invariant I5, as amended by §11b and §11g: **the user's order where one exists,
+            // per-display arrival order otherwise** — never `CGWindowList`'s front-to-back z-order.
+            .sorted { orderKey($0.pid, on: display, ranks) < orderKey($1.pid, on: display, ranks) }
         }
+        return byDisplay
     }
 
     /// I5's sort key, and the two halves are in this order deliberately.
@@ -416,9 +474,21 @@ struct WindowModel: Equatable {
     /// Written as `rank[app?.bundleID ?? ""]` it would give every unidentifiable app whatever rank
     /// an empty-string entry happened to hold — and the entries come from a file the user can edit.
     /// A nil from the world is never guessed at (I1's corollary).
-    private func orderKey(_ pid: pid_t, _ ranks: [String: Int]) -> (Int, UInt64) {
+    ///
+    /// §11g: the second half is **this display's** arrival number (see `displaySeqs`), which is why
+    /// the display is a parameter. **Pins stay global on purpose** — a pinned app is pinned
+    /// everywhere, the rank dominates, and per-display arrival orders only the unpinned tail. "Make
+    /// ordering per-display" reads as though it should apply to the rank as well; it must not.
+    ///
+    /// The fallback is the app's global first-seen `seq`, for a display this app has never been
+    /// *tagged* on: a window minimized since before launch (§3.1's cold-start default) or one
+    /// rerouted by an unplug (finding 27) is placed by `displayID(for:)` without a snapshot ever
+    /// naming that display. It keeps such an app where today's global sequence puts it — which can
+    /// misplace it along the bar, never hide it, the same direction I1 requires of that attribution.
+    private func orderKey(_ pid: pid_t, on display: DisplayNumber, _ ranks: [String: Int]) -> (Int, UInt64) {
         let app = apps[pid]
-        return (app?.bundleID.flatMap { ranks[$0] } ?? Int.max, app?.seq ?? 0)
+        return (app?.bundleID.flatMap { ranks[$0] } ?? Int.max,
+                displaySeqs[display]?[pid] ?? app?.seq ?? 0)
     }
 
     private func appOrderRanks() -> [String: Int] {
@@ -443,15 +513,32 @@ struct WindowModel: Equatable {
     /// persisted, so a visible reorder would silently evaporate on the next launch), when the target
     /// is not an app this model knows, or when both name the same app.
     ///
-    /// The list it returns is `appOrder` extended with every *unpinned* app in first-seen order, so
-    /// the drop is expressed against the order the user is actually looking at. Ids already stored for
-    /// apps that are not running are carried through **at their stored positions**, which is what lets
-    /// a pinned app that has quit find its slot again when it comes back.
-    func appOrder(moving pid: pid_t, onto target: pid_t, after: Bool) -> [String]? {
+    /// The list it returns is `appOrder` extended with every *unpinned* app in **`display`'s** order,
+    /// so the drop is expressed against the order the user is actually looking at. Ids already stored
+    /// for apps that are not running are carried through **at their stored positions**, which is what
+    /// lets a pinned app that has quit find its slot again when it comes back.
+    ///
+    /// §11g / finding 104 — **`display` is the drop's own bar, and the invariant it buys is that the
+    /// list this edits is the list that bar renders.** The unpinned tail used to be global first-seen
+    /// order, which was §11b's own wording and was correct until §11g made the *rendered* tail
+    /// per-display arrival order. On a bar an app had arrived on, the two disagreed: on `[ChatGPT,
+    /// DataGrip, Finder]` (Finder newest there, oldest globally) dropping DataGrip after Finder edited
+    /// `[Finder, ChatGPT, DataGrip]` and stored `[Finder, DataGrip, ChatGPT]` — **two apps the user
+    /// never touched moved, and the dragged app landed somewhere they had not pointed at.** The list
+    /// the drop edits must be the list the bar renders; anything else is a drag doing something other
+    /// than what the user aimed at.
+    ///
+    /// The one shared `orderKey` is why: it is *the* definition of what a bar draws, so ordering the
+    /// tail with it cannot drift from `bars()` the way a second copy of the rule already did. Apps with
+    /// nothing on this bar interleave by the same key's `app.seq` fallback and are simply carried
+    /// through — restricted to the apps `display` shows, the list is that bar, exactly.
+    func appOrder(
+        moving pid: pid_t, onto target: pid_t, after: Bool, on display: DisplayNumber
+    ) -> [String]? {
         guard let dragged = apps[pid]?.bundleID, let landing = apps[target]?.bundleID,
               dragged != landing
         else { return nil }
-        var ids = appOrder + unpinnedBundleIDs()
+        var ids = appOrder + unpinnedBundleIDs(on: display)
         guard let from = ids.firstIndex(of: dragged) else { return nil }
         ids.remove(at: from)
         guard let now = ids.firstIndex(of: landing) else { return nil }
@@ -459,13 +546,19 @@ struct WindowModel: Equatable {
         return ids
     }
 
-    /// Bundle ids of apps the user has never positioned, in first-seen order — i.e. the tail of the
-    /// order `bars()` already draws. Deduped: two live instances of one app (`open -n`) share an
-    /// identifier and therefore share a slot, which is a position, never a disappearance.
-    private func unpinnedBundleIDs() -> [String] {
+    /// Bundle ids of apps the user has never positioned, in the order **`display`'s bar** draws them —
+    /// i.e. the tail of that bar. `orderKey` is the sort, not a copy of it: see `appOrder(moving:…)`.
+    /// The pinned apps it sorts to the front are then dropped by `seen`, which cannot disturb the
+    /// relative order of the ones that survive.
+    ///
+    /// Deduped: two live instances of one app (`open -n`) share an identifier and therefore share a
+    /// slot, which is a position, never a disappearance — and they yield the same string, so which of
+    /// the two the sort reaches first cannot change the result.
+    private func unpinnedBundleIDs(on display: DisplayNumber) -> [String] {
         var seen = Set(appOrder)
+        let ranks = appOrderRanks()
         return apps.values
-            .sorted { $0.seq < $1.seq }
+            .sorted { orderKey($0.pid, on: display, ranks) < orderKey($1.pid, on: display, ranks) }
             .compactMap { app in
                 guard let id = app.bundleID, seen.insert(id).inserted else { return nil }
                 return id

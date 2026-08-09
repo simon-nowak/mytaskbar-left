@@ -116,7 +116,11 @@ final class BarController: NSObject {
                 if !panel.isVisible { panel.orderFront(nil) }
             } else {
                 let panel = BarPanel(frame: frame)
-                panel.bar.onGesture = { [weak self] outcome in self?.handle(outcome) }
+                // §11g: `id` is captured because a drop's arithmetic is a fact about **this** bar
+                // (see `WindowModel.appOrder(moving:onto:after:on:)`), and this closure is the only
+                // place that knows which bar the gesture came from — the outcome carries app
+                // identities, and the model's per-display order is not derivable from those.
+                panel.bar.onGesture = { [weak self] outcome in self?.handle(outcome, on: id) }
                 panel.bar.onMenu = { [weak self] item in self?.makeMenu(for: item) }
                 panels[id] = panel
                 panel.orderFront(nil)
@@ -167,7 +171,7 @@ final class BarController: NSObject {
 
     /// One dispatcher for everything a press on the bar can turn out to be. `BarDragGesture` has
     /// already decided which; this only carries it out.
-    private func handle(_ outcome: BarGestureOutcome) {
+    private func handle(_ outcome: BarGestureOutcome, on display: DisplayNumber) {
         switch outcome {
         case .none:
             break
@@ -187,7 +191,8 @@ final class BarController: NSObject {
                 // `.nonactivatingPanel`; this is what would show it.
                 log.notice("reorder starting; frontmost=\(self.frontmostName(), privacy: .public)")
             }
-            guard let order = coordinator.model.appOrder(moving: dragged, onto: target, after: after)
+            guard let order = coordinator.model.appOrder(
+                moving: dragged, onto: target, after: after, on: display)
             else { return }
             // **§6.10's one sanctioned exception, and the reason it is one.** This lands in the
             // model, so it reaches `refresh()` → `BarView.update`, where a reordered bar changes most
