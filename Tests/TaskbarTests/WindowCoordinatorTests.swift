@@ -9,6 +9,10 @@ import XCTest
 /// finding 44 already deleted one assertion that passed by construction.
 @MainActor
 final class WindowCoordinatorTests: XCTestCase {
+    /// **Hold the result.** `WindowCoordinator.start()` installs `[weak self]` on the source's event
+    /// closure, so a coordinator nothing keeps alive is released the moment this returns and every
+    /// later `fake.send(...)` is silently dropped — the test then reads as "the trigger did nothing"
+    /// with no hint of why. `_ = started(fake)` is only ever safe when nothing follows it.
     private func started(_ fake: FakeWindowSource) -> WindowCoordinator {
         let coordinator = WindowCoordinator(source: fake)
         coordinator.start()
@@ -940,5 +944,357 @@ final class WindowCoordinatorTests: XCTestCase {
             barApps(coordinator).first?.windows.map(\.wid), [200, 100],
             "a relaunched app draws a fresh sequence — the ledger must not survive `.appTerminated`"
         )
+    }
+
+    // MARK: - 12 / §11d + I7 — shortening a window that would sit under the bar
+
+    /// **Every assertion in this section is on the writes we make into another process rather than
+    /// on the model, and that is not a lapse from this file's rule** — auto-resize changes no model
+    /// state whatsoever. `setWindowSize` *is* the whole observable behaviour, so it is what has to
+    /// be pinned. It is also the only feature here that acts on a window the user never touched, on
+    /// our own schedule, which is why I7 exists and why each gate below has a test of its own.
+    ///
+    /// The geometry is this machine's, measured: display 1 is 1920×1080 at the origin, and the bar
+    /// is 30 pt sitting on the display's bottom edge (`visibleFrame.minY - frame.minY == 0.0` on all
+    /// three displays). So a zoomed window is 1080 tall at y 0, and shortening it to the bar's top
+    /// edge means height 1050 with the origin untouched.
+    private func zoomedWindowUnderTheBar(
+        _ fake: FakeWindowSource, height: Double = 1080
+    ) -> ElementRef {
+        fake.barStrips = [1: BarStrip(bottom: 0, top: 30)]
+        fake.addApp(101)
+        let element = fake.addWindow(pid: 101, wid: 100, title: "Doc")
+        fake.onScreen = [
+            ListedWindow(wid: 100, pid: 101, bounds: Rect(x: 0, y: 0, width: 1920, height: height))
+        ]
+        return element
+    }
+
+    /// §11d rule 2's positive case, and I7's "shorten, never move" as an assertion on the world
+    /// rather than on our intent: the height changes, the origin does not, and the width is carried
+    /// through untouched. Repositioning is far more disorienting than shortening, and the seam has
+    /// no call that could do it.
+    ///
+    /// The second listed window is §3.2's Electron case — in `CGWindowList`, no AX element, so it
+    /// cannot be resized at all. It must be skipped silently rather than logged per pass.
+    func testAWindowAtTheDisplayBottomIsShortenedToTheBarsTopEdgeAndNeverMoved() {
+        let fake = FakeWindowSource()
+        _ = zoomedWindowUnderTheBar(fake)
+        fake.onScreen.append(
+            ListedWindow(wid: 777, pid: 101, bounds: Rect(x: 0, y: 0, width: 1920, height: 1080))
+        )
+
+        let coordinator = started(fake)
+
+        XCTAssertEqual(fake.sizeWrites.count, 1, "one window is resizable; the element-less one is skipped")
+        XCTAssertNotNil(coordinator.model.windows[100], "and resizing a window is not a model event at all")
+        XCTAssertEqual(fake.sizeWrites.first?.height, 1050, "the bottom edge goes to the bar's top edge")
+        XCTAssertEqual(fake.sizeWrites.first?.width, 1920, "width travels through unchanged")
+        XCTAssertEqual(
+            fake.onScreen.first?.bounds, Rect(x: 0, y: 0, width: 1920, height: 1050),
+            "the origin is untouched: I7 shortens, it never moves (and the seam cannot move)"
+        )
+    }
+
+    /// **§11d rule 2's whole point, and the line between "Windows-like" and "fights the user".** A
+    /// window whose bottom edge stops 4 pt above the display's bottom edge overlaps the 30 pt bar by
+    /// 26 pt — and the user put it there. Shoving that one is what makes this feature hated.
+    func testAWindowTheUserPlacedOverTheBarIsLeftAlone() {
+        let fake = FakeWindowSource()
+        _ = zoomedWindowUnderTheBar(fake, height: 1076)
+
+        let coordinator = started(fake)
+        XCTAssertEqual(coordinator.status, .running)
+
+        XCTAssertTrue(
+            fake.sizeWrites.isEmpty,
+            "only a window that already reaches the bottom may be shortened (§11d rule 2)"
+        )
+        XCTAssertEqual(fake.onScreen.first?.bounds.height, 1076, "and its geometry is untouched")
+    }
+
+    /// The gate keys on **the window's own display**, not on "a bar exists somewhere". The control
+    /// half is what makes that distinguishable: move the bar onto the window's display and the very
+    /// same window is shortened.
+    func testAWindowOnADisplayWithNoBarIsNeverTouched() {
+        let fake = FakeWindowSource()
+        fake.displays = [
+            DisplayFrame(id: 1, bounds: Rect(x: 0, y: 0, width: 1920, height: 1080)),
+            DisplayFrame(id: 2, bounds: Rect(x: 1920, y: 0, width: 1920, height: 1080)),
+        ]
+        _ = zoomedWindowUnderTheBar(fake)
+        fake.barStrips = [2: BarStrip(bottom: 0, top: 30)]
+
+        let coordinator = started(fake)
+        XCTAssertTrue(fake.sizeWrites.isEmpty, "display 1 has no bar, so nothing on it may be touched")
+        XCTAssertEqual(coordinator.status, .running)
+
+        fake.barStrips = [1: BarStrip(bottom: 0, top: 30)]
+        fake.send(.activeSpaceChanged)
+        fake.drain()
+        XCTAssertEqual(fake.sizeWrites.count, 1, "the same window, now under a bar, is shortened")
+    }
+
+    /// **Not in §11d, and not optional.** A fullscreen window's bounds *are* the display's, so it
+    /// passes the full-height gate — and §3.3 hides the bar on exactly the display whose active
+    /// Space is fullscreen. Without this gate we would cut 30 pt out of a fullscreen video for a bar
+    /// nobody can see.
+    func testAWindowOnADisplayShowingAFullscreenSpaceIsNeverTouched() {
+        let fake = FakeWindowSource()
+        _ = zoomedWindowUnderTheBar(fake)
+        fake.fullscreen = [1]
+
+        let coordinator = started(fake)
+        XCTAssertTrue(fake.sizeWrites.isEmpty, "the bar is hidden there, so there is nothing to make room for")
+        XCTAssertEqual(coordinator.fullscreenDisplays, [1])
+
+        fake.fullscreen = []
+        fake.send(.activeSpaceChanged)
+        fake.drain()
+        XCTAssertEqual(fake.sizeWrites.count, 1, "and when the bar is back, the window is shortened")
+    }
+
+    /// I1's corollary — *a nil from the world is never guessed* — applied to geometry. A window whose
+    /// `kCGWindowBounds` cannot be read is dropped by `filterListedWindows` before this pass sees
+    /// it, which is exactly the state modelled here: no bounds, therefore neither "overlapping" nor
+    /// "not overlapping", therefore skipped. The window keeps its model entry (I1) — a failed
+    /// geometry read may not cost it a thing.
+    func testAWindowWhoseBoundsCannotBeReadIsNeitherResizedNorLostFromTheModel() {
+        let fake = FakeWindowSource()
+        _ = zoomedWindowUnderTheBar(fake)
+        fake.onScreen = []
+
+        let coordinator = started(fake)
+
+        XCTAssertTrue(fake.sizeWrites.isEmpty, "a window with no readable geometry must not be guessed at")
+        XCTAssertNotNil(coordinator.model.windows[100], "and absence from the on-screen list removes nothing (I1)")
+    }
+
+    /// **§11d rule 1.** `AXUIElementSetAttributeValue` on a window's size fires `kAXWindowResized`,
+    /// which routes into the debounced pass that made the write. The echo is consumed by identity,
+    /// one-shot, so one external event costs one write and one pass.
+    ///
+    /// **What this test deliberately also pins, and why:** for a well-behaved app the *write* count
+    /// stays at one even with the suppression deleted — the window's bottom edge now sits at the
+    /// bar's top, so the trigger is arithmetically false on the second pass. A test that asserted
+    /// only the write count would therefore pass against a deleted guard, which is exactly the
+    /// no-op class this codebase has shipped twice (findings 90 and 94). The pass count is what
+    /// makes the suppression observable at all; the loop itself needs the test below.
+    func testOurOwnResizeEchoDoesNotFeedBackIntoThePassThatMadeIt() {
+        let fake = FakeWindowSource()
+        let element = zoomedWindowUnderTheBar(fake)
+
+        let coordinator = started(fake)
+        XCTAssertEqual(coordinator.status, .running)
+
+        XCTAssertEqual(fake.sizeWrites.count, 1)
+        XCTAssertEqual(fake.onScreenReads, 1, "our own echo must not cost the pass that made the write")
+
+        // One-shot, not a permanent mute. This also proves rule 3's registration: the fake delivers
+        // only where something registered, and `kAXWindowResized` has to be on the **window**
+        // element (finding 24's table) or it never arrives at all.
+        XCTAssertTrue(
+            fake.deliverFromWindow(kAXWindowResizedNotification, element),
+            "kAXWindowResized must be registered on the window element or no resize is ever observed"
+        )
+        fake.drain()
+        XCTAssertEqual(fake.onScreenReads, 2, "a resize that is not ours must reach the pass")
+        XCTAssertEqual(fake.sizeWrites.count, 1, "and the shortened window no longer qualifies")
+    }
+
+    /// **The write loop, and the only shape it actually has.** §11d rule 1 says to record the frame
+    /// we set and ignore the echo "when it matches", and an app is free to answer a size write with
+    /// something else: iTerm2 — the app in the user's original complaint — rounds a window's height
+    /// to whole character cells. Its window still reaches below the bar after our write, so the next
+    /// pass computes the same target and writes again, and the app rounds again: MyTaskbar spinning
+    /// forever writing into another process, in the project whose one surviving design principle is
+    /// having no background cost. Comparing frames makes it worse — a clamped answer never matches,
+    /// so nothing would ever be suppressed.
+    ///
+    /// `ResizeAttempt` is the guard that terminates: one write per (target, observed geometry). Two
+    /// echoes per write, because AX promises no number and a guard that only holds for exactly one
+    /// is not a guard — with two, the echo suppression alone leaves the loop wide open.
+    ///
+    /// Delete that ledger check and this test does not fail politely: the fake's scheduler never
+    /// settles, which is what its `drain` precondition exists to catch (I2).
+    func testAnAppThatClampsOurResizeIsWrittenToABoundedNumberOfTimes() {
+        let fake = FakeWindowSource()
+        _ = zoomedWindowUnderTheBar(fake)
+        // Asked 1050, answers 1088 — rounded up to the next 64, and still below the bar's bottom.
+        fake.resizeClamp = { ($0 / 64).rounded(.up) * 64 }
+        fake.resizeEchoCount = 2
+
+        let coordinator = started(fake)
+        XCTAssertNotNil(coordinator.model.windows[100], "the argument with the app costs the window nothing (I1)")
+
+        XCTAssertEqual(
+            fake.sizeWrites.count, 2,
+            "once for the geometry we saw, once for the geometry the app chose, then never again"
+        )
+        XCTAssertEqual(fake.onScreen.first?.bounds.height, 1088, "the app wins the argument and we stop having it")
+        XCTAssertEqual(fake.onScreen.first?.bounds.y, 0, "and it is still never moved")
+    }
+
+    /// An app that refuses the write outright is asked exactly once, so a window that can never be
+    /// shortened does not cost an AX round trip per pass for the rest of the session.
+    func testAnAppThatRefusesTheResizeIsAskedOnceAndNotOnEveryPass() {
+        let fake = FakeWindowSource()
+        _ = zoomedWindowUnderTheBar(fake)
+        fake.resizeFailure = .unknown
+
+        let coordinator = started(fake)
+        fake.send(.activeSpaceChanged)
+        fake.drain()
+        fake.send(.activeSpaceChanged)
+        fake.drain()
+
+        XCTAssertEqual(fake.onScreenReads, 3, "three passes ran")
+        XCTAssertEqual(fake.sizeWrites.count, 1, "and the refused window was asked on the first one only")
+        XCTAssertNotNil(coordinator.model.windows[100], "a refused resize costs the window nothing (I1)")
+    }
+
+    // MARK: - 13 / M4 §11b — a pinned app's slot survives everything I5 protects against
+    //
+    // These are the clause the whole feature exists for. §11b's amended I5 says an app the user has
+    // positioned "must not move because its AX element was replaced, because it was spuriously
+    // detached, or because a recovery pass re-enumerated in a different order" — and each of those
+    // three is a finding that already shipped a bug (82, 89, 92). Every test below therefore does the
+    // thing that **destroys the app's `seq`** and asserts the bar is unmoved anyway.
+    //
+    // Deliberately absent, so nobody adds it thinking it was forgotten: an element-swap (82) variant.
+    // An app's `seq` is sticky across a window destroy and finding 96's ledger hands a window its own
+    // sequence back, so a pinned app's slot is invariant there for reasons that predate this feature
+    // — the test would pass with every line of §11b's code deleted.
+    // `testACrossPassElementSwapRemovesNothingAndChangesNoSequence` already pins that path.
+
+    /// Two bundled apps, Ada first-seen then Bea, both on the bar.
+    private func twoBundledApps(_ fake: FakeWindowSource) {
+        fake.addApp(101, name: "Ada", bundleID: "com.test.ada")
+        fake.addWindow(pid: 101, wid: 1, title: "a1")
+        fake.addApp(102, name: "Bea", bundleID: "com.test.bea")
+        fake.addWindow(pid: 102, wid: 2, title: "b1")
+        fake.markAllOnScreen()
+    }
+
+    /// §11b acceptance 4, and the strongest form of the clause: the app is *gone* — its group, its
+    /// `seq` and finding 96's ledger all destroyed — and it comes back as a **different process**.
+    /// Everything pid-keyed or sequence-keyed has been thrown away, and the slot survives because the
+    /// rank is keyed by bundle identifier and by nothing else.
+    ///
+    /// Without the pinning, Ada re-enters the model with the highest sequence in it and the bar reads
+    /// `Bea, Ada` — finding 82/89/92's shared symptom, reached the honest way.
+    func testAPinnedAppKeepsItsSlotWhenItQuitsAndRelaunchesUnderANewPid() {
+        let fake = FakeWindowSource()
+        twoBundledApps(fake)
+        let coordinator = started(fake)
+        XCTAssertEqual(barApps(coordinator).map(\.name), ["Ada", "Bea"], "first-seen to begin with")
+        XCTAssertEqual(
+            coordinator.model.apps[101]?.bundleID, "com.test.ada",
+            "the identifier reaches the model from the discovery pass, or nothing below is pinnable")
+
+        coordinator.setAppOrder(["com.test.ada", "com.test.bea"])
+
+        // Ada quits for real.
+        fake.apps[101] = nil
+        fake.send(.appTerminated(pid: 101))
+        fake.drain()
+        XCTAssertEqual(barApps(coordinator).map(\.name), ["Bea"])
+        XCTAssertNil(coordinator.model.apps[101])
+
+        // …and relaunches. New pid, new element, new sequence — the stored order names none of them.
+        fake.addApp(201, name: "Ada", bundleID: "com.test.ada")
+        fake.addWindow(pid: 201, wid: 3, title: "a2")
+        fake.markAllOnScreen()
+        fake.send(.appsChanged)
+        fake.drain()
+
+        XCTAssertEqual(
+            barApps(coordinator).map(\.name), ["Ada", "Bea"],
+            "a pinned app returns to its chosen slot, not to the end of the bar (§11b)")
+    }
+
+    /// finding 89's shape, and §11b's "must not move because it was spuriously detached". The guard
+    /// added for 89 stops the *spurious* case; this drives the case where the detach is legitimate —
+    /// both signals agree the app is gone — so the app group and its sequence really are destroyed,
+    /// and then the same process turns out to be alive after all. Only the pinned rank puts it back.
+    func testAPinnedAppKeepsItsSlotAcrossADetachAndReAdoption() {
+        let fake = FakeWindowSource()
+        twoBundledApps(fake)
+        let coordinator = started(fake)
+        coordinator.setAppOrder(["com.test.ada", "com.test.bea"])
+        XCTAssertEqual(barApps(coordinator).map(\.name), ["Ada", "Bea"])
+
+        // Corroborated `.gone`: `isRunning` agrees, so finding 89 lets the detach through.
+        fake.apps[101]?.isRunning = false
+        fake.apps[101]?.windowsFailure = .gone
+        fake.send(.appActivated(pid: 101))
+        fake.drain()
+        XCTAssertNil(coordinator.model.apps[101], "the app group — and its sequence — is gone")
+
+        fake.apps[101]?.isRunning = true
+        fake.apps[101]?.windowsFailure = nil
+        fake.send(.appActivated(pid: 101))
+        fake.drain()
+
+        XCTAssertEqual(coordinator.model.windows.count, 2, "nothing was lost (I1)")
+        XCTAssertEqual(
+            barApps(coordinator).map(\.name), ["Ada", "Bea"],
+            "re-adoption draws a fresh sequence; the user's slot outranks it (§11b)")
+    }
+
+    /// finding 92 with a stored order on top of it. The locked cold start leaves every app tracked and
+    /// empty, and whatever order the recovery pass attaches in **is** the order sequences are drawn
+    /// in — that is the invariant 92 added to I5. Here the recovery runs Ada-first while the user's
+    /// stored order says Bea-first, so the two disagree and only one can win.
+    func testAPinnedAppKeepsItsSlotWhenTheRecoveryPassReEnumeratesInADifferentOrder() {
+        let fake = FakeWindowSource()
+        twoBundledApps(fake)
+        for pid in [pid_t(101), pid_t(102)] { fake.apps[pid]?.windowsFailure = .unknown }
+
+        let coordinator = started(fake)
+        XCTAssertTrue(coordinator.model.windows.isEmpty, "AX was dark: tracked, and empty")
+        // Loaded from `UserDefaults` at launch, exactly as `BarController.start()` loads it.
+        coordinator.setAppOrder(["com.test.bea", "com.test.ada"])
+
+        fake.runningAppOrder = [101, 102]
+        for pid in [pid_t(101), pid_t(102)] { fake.apps[pid]?.windowsFailure = nil }
+        fake.send(.axMayBeUsableAgain)
+        fake.drain()
+
+        XCTAssertEqual(coordinator.model.windows.count, 2, "finding 90's recovery still recovers")
+        XCTAssertEqual(
+            barApps(coordinator).map(\.name), ["Bea", "Ada"],
+            "the recovery pass drew Ada's sequence first; the user's order still decides (§11b)")
+    }
+
+    /// The identifier is read once, on the `runningApp(pid:)` call `attach` already makes — and that
+    /// read can answer nil. An app left permanently unidentified is permanently unpinnable, and worse,
+    /// an app the user *had* pinned would silently sit at the end of the bar for the rest of the
+    /// session. `attach` is re-entered by finding 90's recovery pass, which is where a late identifier
+    /// lands.
+    func testAnIdentifierThatDidNotResolveAtAttachIsPickedUpByALaterPass() {
+        let fake = FakeWindowSource()
+        fake.addApp(101, name: "Ada")
+        fake.addWindow(pid: 101, wid: 1, title: "a1")
+        fake.addApp(102, name: "Bea", bundleID: "com.test.bea")
+        fake.addWindow(pid: 102, wid: 2, title: "b1")
+        fake.markAllOnScreen()
+
+        let coordinator = started(fake)
+        coordinator.setAppOrder(["com.test.bea", "com.test.ada"])
+        XCTAssertNil(coordinator.model.apps[101]?.bundleID)
+        XCTAssertEqual(barApps(coordinator).map(\.name), ["Bea", "Ada"], "Ada is unpinned, so it is last")
+
+        fake.apps[101]?.bundleID = "com.test.ada"
+        fake.send(.axMayBeUsableAgain)
+        fake.drain()
+
+        XCTAssertEqual(coordinator.model.apps[101]?.bundleID, "com.test.ada")
+        XCTAssertEqual(
+            barApps(coordinator).map(\.name), ["Bea", "Ada"],
+            "…and it is still Bea-first, now because the user said so rather than by accident")
+        XCTAssertEqual(
+            coordinator.model.appOrder(moving: 101, onto: 102), ["com.test.ada", "com.test.bea"],
+            "the app is pinnable once the identifier lands")
     }
 }

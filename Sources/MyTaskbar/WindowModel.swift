@@ -34,6 +34,20 @@ enum WindowEvent: Equatable {
     case appHidden(pid: pid_t)
     case appUnhidden(pid: pid_t)
     case appTerminated(pid: pid_t)
+    /// M4 (§11b): the app's **bundle identifier**, read from the world at discovery — the same
+    /// shape as `.appHidden`'s seed (finding 97), and here for the same reason: it is an app-level
+    /// fact that no notification ever announces.
+    ///
+    /// The payload is a non-optional `String` on purpose. §11b keys the user's order by bundle
+    /// identifier, and a `nil` from the world must never be guessed at (I1's corollary) — so an app
+    /// whose identifier does not resolve emits **nothing**, keeps `bundleID == nil`, and is ranked
+    /// as *unpinned* rather than as "sorts first". A nil that could travel in this event would be
+    /// one `?? ""` away from giving every unidentifiable app the same rank.
+    case appBundleIdentified(pid: pid_t, bundleID: String)
+    /// M4 (§11b): the user's app order, as bundle identifiers, newest-first-wins. The one event
+    /// that comes from the *user* rather than from the world, which is why it carries no pid: pids
+    /// change every launch and a stored order that named them would be worthless by design.
+    case appOrderChanged([String])
     case onScreenSnapshot([OnScreenTag])
     /// M3 (§11a): the frontmost app's focused window, or nil for "nothing on the bar is
     /// focused". The event layer resolves the pair — frontmost app *and* its
@@ -63,6 +77,9 @@ struct AppWindowGroup: Equatable {
     /// invariant I5: the app's first window's sequence, sticky for the app's lifetime so
     /// closing the first window does not make the app jump along the bar.
     let seq: UInt64
+    /// M4 (§11b): the only app identity that survives a relaunch. **Nil is a real answer**, not a
+    /// placeholder — see `.appBundleIdentified`.
+    var bundleID: String?
 }
 
 /// What chunk 3 draws: one display's worth of bar, already ordered.
@@ -132,6 +149,22 @@ struct WindowModel: Equatable {
     /// change either way and both directions are a regression.
     private(set) var focusedWid: WindowNumber?
 
+    /// M4 (§11b) — **the user's order, and I5's amended wording lives on this one property.**
+    ///
+    /// I5 used to read "bar order is a monotonic first-seen sequence". It now reads: *bar order is
+    /// the user's order where one exists for that app, and first-seen order otherwise.* Everything
+    /// I5 protected against still applies — a z-order reshuffle, hash-order recovery (finding 92),
+    /// a re-adoption drawing a fresh sequence — and for an app named here it applies **more**
+    /// strongly, because none of those can touch a rank that is keyed by bundle identifier rather
+    /// than by pid, by `seq`, or by AX element. That is the clause the whole feature exists for: an
+    /// app the user positioned must not move because its element was replaced (82), because it was
+    /// spuriously detached (89), or because a recovery pass re-enumerated in a different order (92).
+    ///
+    /// Entries are ordered and unique. An id here that names no running app is **kept** — a pinned
+    /// app that quits must find its slot again when it relaunches, which is only possible if the
+    /// slot outlives the process.
+    private(set) var appOrder: [String] = []
+
     mutating func apply(_ event: WindowEvent) {
         switch event {
         case let .windowDiscovered(pid, appName, wid, title, isMinimized):
@@ -143,7 +176,11 @@ struct WindowModel: Equatable {
             let minted = nextSeq
             nextSeq += 1
             if apps[pid] == nil {
-                apps[pid] = AppWindowGroup(pid: pid, name: appName, isHidden: false, seq: minted)
+                // §11b: `bundleID: nil` — the identifier arrives on its own event, *after* this
+                // one, for the same reason `isHidden` does (finding 97's ordering note): the group
+                // has to exist before an app-level fact can land on it.
+                apps[pid] = AppWindowGroup(
+                    pid: pid, name: appName, isHidden: false, seq: minted, bundleID: nil)
             } else {
                 apps[pid]?.name = appName
             }
@@ -245,6 +282,22 @@ struct WindowModel: Equatable {
                 }
             }
 
+        case let .appBundleIdentified(pid, bundleID):
+            // No-op for an app with no group yet, which is why the coordinator emits this *after*
+            // the pass's discoveries. Never cleared: nothing revokes an app's bundle identifier,
+            // and clearing it would silently unpin the app.
+            apps[pid]?.bundleID = bundleID
+
+        case let .appOrderChanged(ids):
+            // Sanitised on ingest, because this list comes back from `UserDefaults` — which the
+            // user can edit and which survives every future version of this app. A duplicate entry
+            // would give two apps the **same rank**, and Swift's sort is not stable: that is the
+            // non-deterministic reshuffle I5 exists to forbid, arriving through a data file instead
+            // of through code. An empty string is dropped for the same reason — it is not an
+            // identifier, and `bundleID` is nil rather than "" for an app that has none.
+            var seen: Set<String> = []
+            appOrder = ids.filter { !$0.isEmpty && seen.insert($0).inserted }
+
         case let .focusChanged(wid):
             focusedWid = wid
         }
@@ -329,6 +382,9 @@ struct WindowModel: Equatable {
             )
             grouped[display, default: [:]][w.pid, default: []].append(w)
         }
+        // Built once for the whole call rather than per comparison: the sort below asks for it
+        // O(n log n) times.
+        let ranks = appOrderRanks()
         return grouped.mapValues { byPid in
             byPid.compactMap { pid, ws -> BarApp? in
                 guard let app = apps[pid] else { return nil }
@@ -346,10 +402,76 @@ struct WindowModel: Equatable {
                     }
                 )
             }
-            // invariant I5: apps ordered by first-seen sequence, never by CGWindowList's
-            // front-to-back z-order.
-            .sorted { (apps[$0.pid]?.seq ?? 0) < (apps[$1.pid]?.seq ?? 0) }
+            // invariant I5, as amended by §11b: **the user's order where one exists, first-seen
+            // order otherwise** — never `CGWindowList`'s front-to-back z-order.
+            .sorted { orderKey($0.pid, ranks) < orderKey($1.pid, ranks) }
         }
+    }
+
+    /// I5's sort key, and the two halves are in this order deliberately.
+    ///
+    /// `Int.max` for an unpinned app is §11b's "an app not in the list sorts *after* those that
+    /// are, by first-seen" — one comparison, no second sort. **The `flatMap` is the load-bearing
+    /// line:** a nil `bundleID` cannot index the rank table at all, so it takes the unpinned rank.
+    /// Written as `rank[app?.bundleID ?? ""]` it would give every unidentifiable app whatever rank
+    /// an empty-string entry happened to hold — and the entries come from a file the user can edit.
+    /// A nil from the world is never guessed at (I1's corollary).
+    private func orderKey(_ pid: pid_t, _ ranks: [String: Int]) -> (Int, UInt64) {
+        let app = apps[pid]
+        return (app?.bundleID.flatMap { ranks[$0] } ?? Int.max, app?.seq ?? 0)
+    }
+
+    private func appOrderRanks() -> [String: Int] {
+        Dictionary(
+            appOrder.enumerated().map { ($0.element, $0.offset) },
+            uniquingKeysWith: { first, _ in first }
+        )
+    }
+
+    /// M4 (§11b): the list to store after the user drops app `pid` onto app `target`.
+    ///
+    /// **Pure, and it takes two app identities rather than two indices — that is the rule, not a
+    /// style choice.** A window can open or close while the user's finger is down, which changes
+    /// every index on the bar; nothing here reads one, so a concurrent insert cannot make the drop
+    /// land somewhere else. The only ordering fact it uses is *which of the two apps currently
+    /// comes first*, and a third app appearing or vanishing between them cannot change that.
+    ///
+    /// Returns nil — meaning "no move" — when either app has no bundle identifier (nothing could be
+    /// persisted, so a visible reorder would silently evaporate on relaunch), when both are the same
+    /// app, or when they already share a slot.
+    ///
+    /// The list it returns is `appOrder` extended with every *unpinned* app in first-seen order, so
+    /// the drop's effect is expressed against the order the user is actually looking at. Ids already
+    /// stored for apps that are not running are carried through **at their stored positions**, which
+    /// is what lets a pinned app that has quit still find its slot when it comes back.
+    func appOrder(moving pid: pid_t, onto target: pid_t) -> [String]? {
+        guard let dragged = apps[pid]?.bundleID, let landing = apps[target]?.bundleID,
+              dragged != landing
+        else { return nil }
+        var ids = appOrder + unpinnedBundleIDs()
+        guard let from = ids.firstIndex(of: dragged), let to = ids.firstIndex(of: landing)
+        else { return nil }
+        // Dragging rightwards lands *after* the app dropped on, leftwards lands *before* it — the
+        // convention every reorder list uses, and the only one where dragging an app past its
+        // neighbour and back returns it to where it started.
+        let landsAfter = from < to
+        ids.remove(at: from)
+        guard let now = ids.firstIndex(of: landing) else { return nil }
+        ids.insert(dragged, at: landsAfter ? now + 1 : now)
+        return ids
+    }
+
+    /// Bundle ids of apps the user has never positioned, in first-seen order — i.e. the tail of the
+    /// order `bars()` already draws. Deduped: two live instances of one app (`open -n`) share an
+    /// identifier and therefore share a slot, which is a position, never a disappearance.
+    private func unpinnedBundleIDs() -> [String] {
+        var seen = Set(appOrder)
+        return apps.values
+            .sorted { $0.seq < $1.seq }
+            .compactMap { app in
+                guard let id = app.bundleID, seen.insert(id).inserted else { return nil }
+                return id
+            }
     }
 
     /// One line per display for the os_log trace. Cheap enough to build only on change.

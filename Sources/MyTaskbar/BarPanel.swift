@@ -103,3 +103,28 @@ final class BarPanel: NSPanel {
         return NSRect(x: visible.minX, y: y, width: visible.width, height: BarLayout.height)
     }
 }
+
+/// §11d / I7: where the bar's own edges are, for the one thing that needs to know — the
+/// auto-resize pass, which decides whether a window is full-height and how short to make it.
+///
+/// **Distances up from the display's bottom edge, never a rectangle, and that is the whole
+/// design.** `NSScreen` is bottom-left and `kCGWindowBounds` is top-left (§3.2), and handing a
+/// rectangle across that boundary is the sign error that survived three review rounds. A
+/// *distance* has no origin to get wrong: both numbers here are the difference of two values from
+/// the same bottom-left space, and the caller subtracts them from a top-left `maxY`. Same trick as
+/// `barDisplayID` handing over an id rather than a frame.
+///
+/// Lives next to `frame(for:)` deliberately: these two must agree about where the bar is, and
+/// they cannot drift while they are three lines apart.
+@MainActor
+func barStripInsets() -> [DisplayNumber: BarStrip] {
+    var strips: [DisplayNumber: BarStrip] = [:]
+    for screen in NSScreen.screens {
+        guard let id = screen.barDisplayID else { continue }
+        let bar = BarPanel.frame(for: screen)
+        strips[id] = BarStrip(
+            bottom: bar.minY - screen.frame.minY, top: bar.maxY - screen.frame.minY
+        )
+    }
+    return strips
+}

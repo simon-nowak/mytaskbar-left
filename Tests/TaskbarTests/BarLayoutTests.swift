@@ -115,4 +115,71 @@ final class BarLayoutTests: XCTestCase {
         // about the status and not about an accidentally empty fixture.
         XCTAssertEqual(barItems(status: .running, apps: twoApps).count, 3)
     }
+
+    // MARK: - M4 / §11b: press versus drag
+
+    /// §11b's first hazard, and the reason `BarDragGesture` is a value: **a press under the threshold
+    /// is a click, and click semantics are the ones §5 always had.** Three points are asserted here —
+    /// under the threshold, *at* it, and the release — because the failure that matters is a bar where
+    /// every click has quietly become a one-pixel drag.
+    func testAPressUnderTheDragThresholdIsStillAClick() {
+        var gesture = BarDragGesture()
+        let pressed = item(1, "a", pid: 11)
+        let target = item(2, "b", pid: 22)
+        gesture.down(at: CGPoint(x: 10, y: 15), item: pressed)
+        XCTAssertEqual(
+            gesture.dragged(to: CGPoint(x: 13, y: 15), target: target), .none,
+            "3 pt is a hand resting on a trackpad, not a drag")
+        XCTAssertEqual(
+            gesture.dragged(to: CGPoint(x: 14, y: 15), target: target), .none,
+            "and the threshold itself is not past it")
+        XCTAssertEqual(gesture.up(at: CGPoint(x: 14, y: 15), inBar: true), .click(pressed))
+    }
+
+    /// The other side of the same rule. Note what the release is: `.finished`, **never** a click — a
+    /// drag that also raised the window it started from is what deciding on mouse-down would give.
+    func testAPressPastTheThresholdBecomesADragAndNeverAClick() {
+        var gesture = BarDragGesture()
+        gesture.down(at: .zero, item: item(1, "a", pid: 11))
+        XCTAssertEqual(
+            gesture.dragged(to: CGPoint(x: 40, y: 0), target: item(2, "b", pid: 22)),
+            .reorder(dragged: 11, onto: 22),
+            "identities, never indices — a mid-drag insert must not move the drop")
+        XCTAssertEqual(gesture.up(at: CGPoint(x: 40, y: 0), inBar: true), .finished(cancelled: false))
+    }
+
+    /// §11b: cross-display drags are out of scope, so a drop outside the source panel **cancels**.
+    /// The middle assertion is the half that matters — while the cursor is off the bar there is
+    /// nothing to land on, so no reorder is even proposed.
+    func testADropOutsideTheSourceBarIsCancelled() {
+        var gesture = BarDragGesture()
+        gesture.down(at: .zero, item: item(1, "a", pid: 11))
+        XCTAssertEqual(
+            gesture.dragged(to: CGPoint(x: 40, y: 0), target: item(2, "b", pid: 22)),
+            .reorder(dragged: 11, onto: 22))
+        XCTAssertEqual(gesture.dragged(to: CGPoint(x: 40, y: 900), target: nil), .none)
+        XCTAssertEqual(gesture.up(at: CGPoint(x: 40, y: 900), inBar: false), .finished(cancelled: true))
+    }
+
+    /// §5's grant item and §4's disabled item are not apps: neither can be dragged nor dropped on,
+    /// and the grant item in particular must keep working as a click — it is the only thing between a
+    /// user with a revoked grant and a working app.
+    func testTheTwoSingleItemStatesAreNeitherDraggedNorADropTarget() {
+        var gesture = BarDragGesture()
+        gesture.down(at: .zero, item: grantAccessItem)
+        XCTAssertEqual(gesture.dragged(to: CGPoint(x: 40, y: 0), target: item(1, "a", pid: 11)), .none)
+        XCTAssertEqual(gesture.up(at: CGPoint(x: 40, y: 0), inBar: true), .click(grantAccessItem))
+
+        var onto = BarDragGesture()
+        onto.down(at: .zero, item: item(1, "a", pid: 11))
+        XCTAssertEqual(onto.dragged(to: CGPoint(x: 40, y: 0), target: identityUnavailableItem), .none)
+    }
+
+    /// A drag that never leaves the group it started on proposes nothing: §11b moves whole app
+    /// groups, so dropping Finder's second window onto its first is not a reorder.
+    func testADragWithinOneAppGroupProposesNoReorder() {
+        var gesture = BarDragGesture()
+        gesture.down(at: .zero, item: item(1, "a", pid: 11))
+        XCTAssertEqual(gesture.dragged(to: CGPoint(x: 40, y: 0), target: item(2, "b", pid: 11)), .none)
+    }
 }

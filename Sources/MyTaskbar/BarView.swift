@@ -122,6 +122,82 @@ func barItems(status: CoordinatorStatus, apps: [BarApp]) -> [BarItem] {
     }
 }
 
+/// M4 (§11b): what one press-drag-release on the bar amounts to, decided by `BarDragGesture` and
+/// carried out by `BarController`. Four cases, because a press is genuinely four things until it
+/// ends.
+enum BarGestureOutcome: Equatable {
+    case none
+    /// A press that never passed the threshold. Click semantics are the ones §5 always had.
+    case click(BarItem)
+    /// **App identities, never indices** (§11b's live-model rule). One drag emits a run of these —
+    /// each one is "the group under the cursor right now" — and applying the same one twice is a
+    /// no-op, so the run is idempotent per position.
+    case reorder(dragged: pid_t, onto: pid_t)
+    case finished(cancelled: Bool)
+}
+
+/// M4 (§11b): the press-versus-drag decision, as a value with no AppKit in it.
+///
+/// It is a separate type for one reason: **the threshold and the click fallback are the two rules
+/// §11b's own table lists as hazards, and neither is testable through an `NSEvent`.** A hit-test
+/// result and a point are all it takes to drive every branch, so the view's three mouse overrides
+/// reduce to coordinate conversion plus a hit-test — and the rules themselves are asserted directly.
+struct BarDragGesture {
+    /// §11b: ~4 pt. Below it the press is a click; a taskbar button is a small target and a hand
+    /// resting on a trackpad moves a point or two.
+    static let threshold: CGFloat = 4
+
+    private var origin: CGPoint?
+    private var pressed: BarItem?
+    private var dragging = false
+
+    /// **Holds the pressed `BarItem`, not its index.** The model can change between press and
+    /// release, and an index would then name a different app's button.
+    mutating func down(at point: CGPoint, item: BarItem?) {
+        origin = point
+        pressed = item
+        dragging = false
+    }
+
+    /// `target` is the item under the cursor now, or nil for empty bar space **and for a cursor that
+    /// has left the bar** — §11b puts cross-display drags out of scope, so a drag that wanders off
+    /// the source panel simply has nothing to land on until it comes back.
+    mutating func dragged(to point: CGPoint, target: BarItem?) -> BarGestureOutcome {
+        guard let origin, let pressed, case .window(_) = pressed.kind else { return .none }
+        if !dragging {
+            guard hypot(point.x - origin.x, point.y - origin.y) > Self.threshold else { return .none }
+            dragging = true
+        }
+        // The two single-item states (§5's grant item, §4's disabled one) are not apps and cannot be
+        // a drop target; `pid` is 0 on both, which would name no app anyway.
+        guard let target, case .window(_) = target.kind, target.pid != pressed.pid else { return .none }
+        return .reorder(dragged: pressed.pid, onto: target.pid)
+    }
+
+    /// A press that never became a drag is a click, and that is the whole of §11b's first hazard.
+    ///
+    /// **Where the action fires had to move, and this is the one place §11b's "click semantics are
+    /// unchanged" is not literally achievable:** the old handler acted on mouse-*down*, and you
+    /// cannot know whether a press is a click until it ends. What a click *does* is unchanged; when
+    /// it does it moved from press to release. There is no third option — deciding on mouse-down
+    /// means every drag also raises the window it started from.
+    mutating func up(at point: CGPoint, inBar: Bool) -> BarGestureOutcome {
+        defer {
+            origin = nil
+            pressed = nil
+            dragging = false
+        }
+        guard dragging else {
+            guard let pressed else { return .none }
+            return .click(pressed)
+        }
+        // §11b: a drop outside the source panel is **cancelled**, not applied to another display.
+        // Panels are per display and a window's display is model-derived (§3.2), so landing an item
+        // on another display's bar would mean *moving the window*, which is a different feature.
+        return .finished(cancelled: !inBar)
+    }
+}
+
 /// `NSRunningApplication.icon` is a cross-process lookup; drawing is per dirty rect, so it
 /// would otherwise be paid on every spinner tick. Pruned to the pids actually on a bar, so
 /// a long session does not accumulate an icon per dead process.
@@ -146,7 +222,9 @@ enum AppIconCache {
 /// One custom view per panel. Draws icon + title per window, grouped by app, in the order it
 /// is handed. No layer tree, no subviews, no `NSVisualEffectView` (§3.3), no animation.
 final class BarView: NSView {
-    var onClick: (@MainActor (BarItem) -> Void)?
+    /// M4: one closure for the whole press-drag-release, replacing the old `onClick`. The gesture
+    /// decides which of §11b's outcomes it was; the controller carries it out.
+    var onGesture: (@MainActor (BarGestureOutcome) -> Void)?
     /// §9. `nil` means empty bar space, which the controller turns into the Quit-MyTaskbar
     /// menu — the same branch as the two non-window items.
     var onMenu: (@MainActor (BarItem?) -> NSMenu?)?
@@ -168,6 +246,8 @@ final class BarView: NSView {
     /// where they are declared.
     private var hoverIndex: Int?
     private var hoverArea: NSTrackingArea?
+    /// M4 (§11b). View state for the same reason `hoverIndex` is: the cursor is not a model input.
+    private var gesture = BarDragGesture()
     private let font = NSFont.systemFont(ofSize: 11)
     /// §11a constraint 2: bold must not change layout, and it structurally cannot —
     /// `BarLayout.slotWidth` takes a count and a bar width and no items at all, so there is no
@@ -344,6 +424,10 @@ final class BarView: NSView {
         return BarLayout.itemIndex(atX: point.x, slot: slot, count: items.count)
     }
 
+    private func item(atX x: CGFloat) -> BarItem? {
+        BarLayout.itemIndex(atX: x, slot: slot, count: items.count).map { items[$0] }
+    }
+
     /// finding 40's belt-and-braces partner: this is AppKit's own hook and it is the one
     /// that actually fires on a light/dark switch. `BarController` also listens for
     /// `AppleInterfaceThemeChangedNotification` because §3.3 specifies it; both do the same
@@ -352,11 +436,42 @@ final class BarView: NSView {
         setNeedsDisplay(bounds)
     }
 
-    /// ponytail: acts on mouse-down, not up. One method, no drag state; a taskbar button has
-    /// nothing to cancel into.
+    // MARK: - Press, drag, release (§11b)
+    //
+    // These three are adapters and nothing else: convert to view coordinates, hit-test, hand both to
+    // `BarDragGesture`. Every decision — threshold, click fallback, cancel — is in that value, which
+    // is what makes the rules assertable without an `NSEvent`.
+    //
+    // invariant I4 holds here for the same structural reason it holds for a click: the panel is a
+    // `.nonactivatingPanel`, and **nothing on this path activates anything**. `BarController`'s
+    // reorder branch calls no `activate()`, which is the difference from `handleClick`. The panel
+    // also sets `isMovableByWindowBackground = false` and this view returns
+    // `mouseDownCanMoveWindow = false`, without which a horizontal drag would drag the *bar*.
+    //
+    // M3's note about acting on mouse-down no longer applies: this now has something to cancel into,
+    // which is exactly what §11b's threshold asks for. See `BarDragGesture.up`.
+
     override func mouseDown(with event: NSEvent) {
-        guard let index = itemIndex(at: event) else { return }
-        onClick?(items[index])
+        let point = convert(event.locationInWindow, from: nil)
+        gesture.down(at: point, item: item(atX: point.x))
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        // Off the bar means no target at all — §11b's cross-display rule, applied at the one place
+        // that could otherwise reorder from a cursor sitting over another display.
+        let target = bounds.contains(point) ? item(atX: point.x) : nil
+        deliver(gesture.dragged(to: point, target: target))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        deliver(gesture.up(at: point, inBar: bounds.contains(point)))
+    }
+
+    private func deliver(_ outcome: BarGestureOutcome) {
+        guard outcome != .none else { return }
+        onGesture?(outcome)
     }
 
     /// §9's presentation decision: build the menu, hand it back, and let AppKit present and

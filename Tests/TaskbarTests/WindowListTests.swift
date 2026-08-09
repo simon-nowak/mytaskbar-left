@@ -101,6 +101,34 @@ final class WindowListTests: XCTestCase {
         XCTAssertEqual(fullscreenSpaceDisplays([0, 999_999]), [])
     }
 
+    /// §11d / I7's one coordinate-space conversion, against the real `NSScreen`. This repo's history
+    /// is bottom-left/top-left sign errors surviving review, so the two properties that make the
+    /// conversion safe are asserted rather than argued: each inset is a **non-negative distance up
+    /// from its display's bottom edge**, and the gap between them is exactly the bar's height. A
+    /// negative or flipped value here is the shape that would have a window shortened to the wrong
+    /// edge — or grown.
+    @MainActor
+    func testTheBarStripIsTheBarsHeightAboveEachDisplaysBottomEdge() {
+        for (id, strip) in barStripInsets() {
+            XCTAssertGreaterThanOrEqual(strip.bottom, 0, "display \(id): the bar cannot sit below its display")
+            XCTAssertEqual(
+                strip.top - strip.bottom, Double(BarLayout.height), accuracy: 0.001,
+                "display \(id): the strip must be exactly the bar, in the same space as the bar"
+            )
+        }
+    }
+
+    /// A `kCGWindowBounds` that cannot be read drops the whole entry, which is what makes §11d's
+    /// "a nil geometry read touches nothing" true one layer down: the auto-resize pass never sees
+    /// a window it has no bounds for, so it cannot guess in either direction.
+    func testAnUnreadableBoundsDropsTheEntryRatherThanDefaultingIt() {
+        var missing = entry()
+        missing["kCGWindowBounds"] = nil
+        var malformed = entry()
+        malformed["kCGWindowBounds"] = ["X": 0, "Y": 0, "Width": 400]
+        XCTAssertTrue(filterListedWindows([missing, malformed]).isEmpty)
+    }
+
     @MainActor
     func testFilterParsesRealCoreGraphicsOutput() {
         // Guards the string keys above against a CFNumber-vs-Int bridging surprise: the

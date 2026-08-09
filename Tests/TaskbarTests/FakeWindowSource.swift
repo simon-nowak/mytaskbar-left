@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 @testable import MyTaskbar
 
@@ -25,6 +26,10 @@ import Foundation
 final class FakeWindowSource: WindowSource {
     struct App {
         var name: String
+        /// §11b: `nil` by default, and that is fidelity rather than convenience — a process that is
+        /// not bundled genuinely has none, and an app is unpinnable until this resolves. A test that
+        /// means to pin an app has to name its identifier out loud.
+        var bundleID: String?
         var isTerminated = false
         var isProhibited = false
         /// finding 89's corroboration answer, independent of `isTerminated` on purpose: the two
@@ -60,6 +65,11 @@ final class FakeWindowSource: WindowSource {
     /// Which displays the CGS query calls fullscreen. Filtered to the live displays on read, so a
     /// stale id can never leak into the coordinator's set.
     var fullscreen: Set<DisplayNumber> = []
+    /// §11d / I7: which displays have a bar, and where its edges are. **Empty by default, i.e.
+    /// auto-resize is opt-in per test**, so the fifty tests written before §11d keep asserting
+    /// exactly what they were written for — and so a test that means to exercise a write into
+    /// another process has to say so out loud.
+    var barStrips: [DisplayNumber: BarStrip] = [:]
     var mainDisplayID: DisplayNumber = 1
     /// Deliberately not the test process's pid: the own-pid guard must not depend on which pid the
     /// test runner happened to get.
@@ -80,6 +90,28 @@ final class FakeWindowSource: WindowSource {
     var titles: [ElementRef: String] = [:]
     var minimized: [ElementRef: Bool] = [:]
 
+    // MARK: §11d / I7 — the write into another process
+
+    /// Every `kAXSize` write **attempted**, in order — a refused one counts, because the thing I7
+    /// bounds is the round trip into another process, not its success. Auto-resize changes no model
+    /// state at all, so this list *is* the feature's observable behaviour and every §11d assertion
+    /// is made against it.
+    private(set) var sizeWrites: [(element: ElementRef, width: Double, height: Double)] = []
+    /// What the app does with the height we asked for. Nil is a well-behaved app: it ends up exactly
+    /// the size requested. A clamp models an app that answers with something else — iTerm2 rounds a
+    /// window's height to whole character cells — which is the only shape the resize loop has.
+    var resizeClamp: ((Double) -> Double)?
+    var resizeFailure: AXFailure?
+    /// How many `kAXWindowResized` notifications one write delivers. AX guarantees no number, and a
+    /// guard that only holds for exactly one is not a guard.
+    var resizeEchoCount = 1
+    /// How many times the on-screen list has been read, i.e. how many tag passes have run. Pinned
+    /// by §11d's echo test: feeding our own write back into the pass that made it is the shape the
+    /// loop starts from, and it is invisible in the write count for a well-behaved app.
+    private(set) var onScreenReads = 0
+
+    private var pendingEchoes: [ElementRef] = []
+
     var onEvent: ((WindowSourceEvent) -> Void)?
 
     private var owner: [ElementRef: pid_t] = [:]
@@ -96,8 +128,8 @@ final class FakeWindowSource: WindowSource {
 
     // MARK: - Scripting helpers
 
-    func addApp(_ pid: pid_t, name: String? = nil) {
-        apps[pid] = App(name: name ?? "App\(pid)")
+    func addApp(_ pid: pid_t, name: String? = nil, bundleID: String? = nil) {
+        apps[pid] = App(name: name ?? "App\(pid)", bundleID: bundleID)
         owner[appElement(pid: pid)] = pid
     }
 
@@ -206,8 +238,12 @@ final class FakeWindowSource: WindowSource {
         // Sorted so discovery order — and therefore I5's sequence — is deterministic.
         (runningAppOrder ?? apps.keys.sorted()).compactMap { pid in
             apps[pid].map {
+                // `name` **and** `bundleID` nil here, mirroring the real source exactly: both are
+                // bundle lookups that §3.1 keeps off the once-a-second churn path. A coordinator that
+                // read the identifier from this list instead of from `runningApp(pid:)` would find
+                // nil and no app would ever be pinnable — which is why the fake must not be generous.
                 RunningApp(pid: pid, isTerminated: $0.isTerminated,
-                           isProhibited: $0.isProhibited, name: nil)
+                           isProhibited: $0.isProhibited, name: nil, bundleID: nil)
             }
         }
     }
@@ -215,7 +251,7 @@ final class FakeWindowSource: WindowSource {
     func runningApp(pid: pid_t) -> RunningApp? {
         guard let app = apps[pid] else { return nil }
         return RunningApp(pid: pid, isTerminated: app.isTerminated,
-                          isProhibited: app.isProhibited, name: app.name)
+                          isProhibited: app.isProhibited, name: app.name, bundleID: app.bundleID)
     }
 
     func isRunning(pid: pid_t) -> Bool { apps[pid]?.isRunning ?? false }
@@ -276,7 +312,44 @@ final class FakeWindowSource: WindowSource {
 
     func pid(of element: ElementRef) -> pid_t? { owner[element] }
 
-    func onScreenWindows() -> [ListedWindow] { onScreen }
+    /// §11d: the write, plus the two things a real AX write also does — it changes the world the
+    /// next `CGWindowList` read sees, and it makes the window's own AX server post
+    /// `kAXWindowResized`.
+    ///
+    /// The echo is **scheduled, never delivered synchronously**, because a real observer delivers on
+    /// the run loop after the write returns. Delivering it inline would re-enter the coordinator in
+    /// the middle of the pass that made the write and would test a situation that cannot happen.
+    func setWindowSize(_ element: ElementRef, width: Double, height: Double) -> AXFailure? {
+        sizeWrites.append((element: element, width: width, height: height))
+        if let failure = resizeFailure { return failure }
+        let applied = resizeClamp?(height) ?? height
+        if let wid = wids[element], let index = onScreen.firstIndex(where: { $0.wid == wid }) {
+            let old = onScreen[index]
+            onScreen[index] = ListedWindow(
+                wid: old.wid, pid: old.pid,
+                // Origin untouched: I7 says shorten, never move, and a fake that moved the window
+                // itself would make that assertion vacuous.
+                bounds: Rect(x: old.bounds.x, y: old.bounds.y, width: width, height: applied)
+            )
+        }
+        // The element cannot be captured by a `@Sendable` closure (it holds a CF handle), so the
+        // echoes queue here and one scheduled flush drains them in order.
+        pendingEchoes.append(contentsOf: repeatElement(element, count: resizeEchoCount))
+        after(0) { [weak self] in self?.flushResizeEchoes() }
+        return nil
+    }
+
+    private func flushResizeEchoes() {
+        let echoes = pendingEchoes
+        pendingEchoes = []
+        for element in echoes { _ = deliverFromWindow(kAXWindowResizedNotification, element) }
+    }
+
+    func onScreenWindows() -> [ListedWindow] {
+        onScreenReads += 1
+        return onScreen
+    }
+
     func displayFrames() -> [DisplayFrame] { displays }
 
     /// finding 88's degradation modelled where it actually happens: a missing symbol answers

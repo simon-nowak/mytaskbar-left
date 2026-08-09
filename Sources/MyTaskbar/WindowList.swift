@@ -28,6 +28,19 @@ struct DisplayFrame: Equatable {
     let bounds: Rect
 }
 
+/// §11d / I7: one display's bar, as **distances up from that display's bottom edge**. Computed by
+/// `barStripInsets()`, which is where the reason it is not a rectangle is written down.
+///
+/// A display with no bar has no entry at all — that absence is one of I7's gates, so it must be
+/// expressible.
+struct BarStrip: Equatable {
+    /// The bar's bottom edge. Zero unless something below the bar reserves space (a bottom-edge
+    /// Dock); measured 0.0 on all three displays of this machine.
+    let bottom: Double
+    /// The bar's top edge — where the bottom edge of a shortened window is put.
+    let top: Double
+}
+
 /// F7 as corrected by finding 14: `layer == 0`, `wid != 0`, and a size floor.
 /// Deliberately *not* here: `kCGWindowAlpha == 0` (nothing on-screen measures 0, and a
 /// window mid-fade would flicker out of the bar) and an own-pid filter (our panels sit

@@ -38,7 +38,17 @@ final class BarController: NSObject {
     /// door the parameter exists to close.
     private var liveDisplays: Set<DisplayNumber> = []
     private var placeToken = 0
+    /// M4 (§11b): the order as it stood when the current drag began, or nil when no drag is in
+    /// flight. It exists because the drag **commits as it moves** — that is what makes the bar
+    /// itself the drag preview — so "a drop outside the source panel cancels" needs something to go
+    /// back to. Snapshotted on the first reorder step rather than on a press, so a plain click
+    /// stores nothing and cancels nothing.
+    private var orderBeforeDrag: [String]?
     private let log = Logger(subsystem: "local.mytaskbar", category: "bar")
+
+    /// M4 (§11b): the app's **first and only** persisted state. An ordered list of bundle
+    /// identifiers, never pids — pids change every launch.
+    private static let appOrderKey = "barAppOrder"
 
     init(coordinator: WindowCoordinator) {
         self.coordinator = coordinator
@@ -62,6 +72,11 @@ final class BarController: NSObject {
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(themeDidChange),
             name: NSNotification.Name("AppleInterfaceThemeChangedNotification"), object: nil)
+        // §11b, and **before `place()`** so the very first paint is already in the user's order
+        // rather than snapping into it a frame later. Read here rather than in `WindowCoordinator`
+        // on purpose: the coordinator reaches the platform only through `WindowSource`, and a
+        // defaults read there would also leak the test runner's own defaults into its test suite.
+        coordinator.setAppOrder(UserDefaults.standard.stringArray(forKey: Self.appOrderKey) ?? [])
         place()
     }
 
@@ -101,7 +116,7 @@ final class BarController: NSObject {
                 if !panel.isVisible { panel.orderFront(nil) }
             } else {
                 let panel = BarPanel(frame: frame)
-                panel.bar.onClick = { [weak self] item in self?.handleClick(item) }
+                panel.bar.onGesture = { [weak self] outcome in self?.handle(outcome) }
                 panel.bar.onMenu = { [weak self] item in self?.makeMenu(for: item) }
                 panels[id] = panel
                 panel.orderFront(nil)
@@ -148,7 +163,64 @@ final class BarController: NSObject {
         for panel in panels.values { panel.bar.setNeedsDisplay(panel.bar.bounds) }
     }
 
-    // MARK: - Click (§5)
+    // MARK: - Press, drag, release (§5 click, §11b reorder)
+
+    /// One dispatcher for everything a press on the bar can turn out to be. `BarDragGesture` has
+    /// already decided which; this only carries it out.
+    private func handle(_ outcome: BarGestureOutcome) {
+        switch outcome {
+        case .none:
+            break
+
+        case .click(let item):
+            handleClick(item)
+
+        case let .reorder(dragged, target):
+            // The snapshot has to be taken before the first change and only then — a press that
+            // never moves must leave nothing behind to restore.
+            if orderBeforeDrag == nil {
+                orderBeforeDrag = coordinator.model.appOrder
+                // invariant I4, checked by mechanism and not by eye — the same before/after pair
+                // finding 71 used for the context menu, and the same risk: a drag is the other
+                // gesture that conventionally activates its owner. The `.finished` branch logs the
+                // "after". A drag that changes `frontmost` is a defect even though the panel is
+                // `.nonactivatingPanel`; this is what would show it.
+                log.notice("reorder starting; frontmost=\(self.frontmostName(), privacy: .public)")
+            }
+            guard let order = coordinator.model.appOrder(moving: dragged, onto: target) else { return }
+            // **§6.10's one sanctioned exception, and the reason it is one.** This lands in the
+            // model, so it reaches `refresh()` → `BarView.update`, where a reordered bar changes most
+            // of its items and the per-item invalidations union into what is effectively a full-bar
+            // repaint — several per second while the drag lasts. That is acceptable *here and
+            // nowhere else* because it is bounded by the user's hand and stops the instant they let
+            // go: there is no idle cost, and no event outside a live drag can reach this line. A
+            // repaint budget that also had to cover a spinner ticking at 1 Hz forever is what §6.10
+            // is actually about. Do not read this as §6.10 being relaxed, and do not copy the
+            // pattern to anything the user is not holding.
+            //
+            // Committing as the cursor moves — rather than previewing and applying on release — is
+            // also what keeps the drop honest under §11b's live-model rule: every step recomputes
+            // from the current model against two app identities, so a window opening mid-drag cannot
+            // shift where the release lands.
+            coordinator.setAppOrder(order)
+
+        case .finished(let cancelled):
+            let snapshot = orderBeforeDrag
+            orderBeforeDrag = nil
+            // A drag that never found a target changed nothing, so there is nothing to restore and
+            // nothing worth writing to disk.
+            guard let snapshot else { return }
+            if cancelled {
+                coordinator.setAppOrder(snapshot)
+                log.notice("reorder cancelled: dropped outside the source panel (§11b)")
+                return
+            }
+            UserDefaults.standard.set(coordinator.model.appOrder, forKey: Self.appOrderKey)
+            log.notice(
+                "reorder committed; frontmost=\(self.frontmostName(), privacy: .public) (I4)"
+            )
+        }
+    }
 
     private func handleClick(_ item: BarItem) {
         switch item.kind {
@@ -246,15 +318,33 @@ final class BarController: NSObject {
     // MARK: - Context menu (§9)
 
     /// Called from `BarView.menu(for:)`; `item` is nil for empty bar space.
-    private func makeMenu(for item: BarItem?) -> NSMenu? {
+    ///
+    /// Internal rather than private **so the menu the user actually gets is assertable**, not just
+    /// the function that decides its contents. `contextMenuActions` was right and this was wrong for
+    /// as long as only the function had a test — see the finding-83 note on the non-window branch
+    /// below.
+    func makeMenu(for item: BarItem?) -> NSMenu? {
         // invariant I4, checked by mechanism and not by eye (§9.2). This pairs with the
         // reading in `menuDidClose`. A context menu is the one UI element that conventionally
         // *does* activate its owner, and the reason to expect otherwise here — `NSStatusItem`
         // menus in `LSUIElement` apps don't activate theirs — is an analogy, not a citation.
         log.notice("menu opening; frontmost=\(self.frontmostName(), privacy: .public)")
 
+        // **One source of menu contents.** This branch used to hardcode `[.quitTaskbar]` while
+        // `contextMenuActions(kind: nil, …)` answered `[.restartTaskbar, .quitTaskbar]`, so finding
+        // 83's "Restart is in every menu" was false in exactly the menu §9 / finding 85 names as the
+        // *recovery path*: empty bar space, `Grant Accessibility access`, and the disabled item. A
+        // stuck user's two options there are the grant item and Restart, and Restart was the one
+        // missing. The tests stayed green because they asserted the function, never this caller.
+        //
+        // `item?.kind` is the honest input and not a stand-in for nil: nil is empty bar space, and
+        // the two single-item kinds take the same branch inside the function (finding 73). The five
+        // booleans are the no-window answers — this branch has no window to probe.
         guard let item, case .window(let wid) = item.kind else {
-            return buildMenu([.quitTaskbar], appName: "", wid: 0, pid: 0)
+            let actions = contextMenuActions(
+                kind: item?.kind, hasWindowElement: false, isMinimized: false,
+                hasMinimizeButton: false, hasCloseButton: false, hasFullScreenButton: false)
+            return buildMenu(actions, appName: "", windowTitle: "", wid: 0, pid: 0)
         }
         let appName = NSRunningApplication(processIdentifier: item.pid)?.localizedName
             ?? item.title
@@ -271,7 +361,11 @@ final class BarController: NSObject {
             hasCloseButton: target.map { hasButton(kAXCloseButtonAttribute, of: $0) } ?? false,
             hasFullScreenButton: target.map { hasButton(kAXFullScreenButtonAttribute, of: $0) } ?? false
         )
-        return buildMenu(actions, appName: appName, wid: wid, pid: item.pid)
+        // `item.title` is the model's already-resolved label — the AX title, or the app name when
+        // there is none (finding 38) — so the window rows read `Minimize “Untitled.rtf”` and an
+        // Electron window reads `Minimize “Slack”`. Read fresh with the menu, like every other
+        // input here: a title that changed since the last repaint should name the current window.
+        return buildMenu(actions, appName: appName, windowTitle: item.title, wid: wid, pid: item.pid)
     }
 
     /// The documented check §9 chose over an undocumented state read: no button, no item.
@@ -285,15 +379,19 @@ final class BarController: NSObject {
         return false
     }
 
-    private func buildMenu(
-        _ actions: [WindowMenuAction], appName: String, wid: WindowNumber, pid: pid_t
+    /// Internal for the same reason `makeMenu` is, and now for a second one: §9's third menu — the
+    /// `NSStatusItem` one — is built from here too (`statusItemMenu`), so `Restart MyTaskbar` takes
+    /// the identical route there as in every context menu. One label, one dispatcher, one relaunch.
+    func buildMenu(
+        _ actions: [WindowMenuAction], appName: String, windowTitle: String,
+        wid: WindowNumber, pid: pid_t
     ) -> NSMenu {
         let menu = NSMenu()
         menu.delegate = self
         for action in actions {
             guard action != .separator else { menu.addItem(.separator()); continue }
             let mi = NSMenuItem(
-                title: action.title(appName: appName),
+                title: action.title(appName: appName, windowTitle: windowTitle),
                 action: #selector(performMenuCommand(_:)),
                 keyEquivalent: ""
             )

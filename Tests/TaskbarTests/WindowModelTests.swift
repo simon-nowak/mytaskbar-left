@@ -418,4 +418,183 @@ final class WindowModelTests: XCTestCase {
     private func tag(_ wid: WindowNumber, _ display: DisplayNumber) -> OnScreenTag {
         OnScreenTag(wid: wid, displayID: display)
     }
+
+    // MARK: - M4 / §11b: the user's order, keyed by bundle identifier
+
+    private static let ada = "com.test.ada"
+    private static let bea = "com.test.bea"
+    private static let cyd = "com.test.cyd"
+
+    private func identified(_ pid: pid_t, _ bundleID: String) -> WindowEvent {
+        .appBundleIdentified(pid: pid, bundleID: bundleID)
+    }
+
+    /// Just the app names, in bar order — which is the one thing every assertion below is about.
+    private func appNames(_ m: WindowModel) -> [String] {
+        (m.bars(mainDisplayID: 1)[1] ?? []).map(\.name)
+    }
+
+    /// Three bundled apps, discovered — and therefore first-seen ordered — Ada, Bea, Cyd.
+    private func threeBundledApps() -> WindowModel {
+        model([
+            discovered(1, "Ada", 101), identified(1, Self.ada),
+            discovered(2, "Bea", 201), identified(2, Self.bea),
+            discovered(3, "Cyd", 301), identified(3, Self.cyd),
+            .onScreenSnapshot([tag(101, 1), tag(201, 1), tag(301, 1)]),
+        ])
+    }
+
+    /// invariant I5 as §11b amends it: **the user's order where one exists, first-seen otherwise.**
+    /// The first assertion is the "otherwise" half, so the second cannot pass on an empty fixture.
+    func testUserOrderOverridesFirstSeenOrder() {
+        var m = threeBundledApps()
+        XCTAssertEqual(appNames(m), ["Ada", "Bea", "Cyd"], "no stored order ⇒ first-seen")
+        m.apply(.appOrderChanged([Self.cyd, Self.ada, Self.bea]))
+        XCTAssertEqual(appNames(m), ["Cyd", "Ada", "Bea"])
+    }
+
+    /// §11b: "an app not in the list sorts **after** those that are, by first-seen". Bea is pinned
+    /// although it was seen second, so the two unpinned apps must fall in behind it while keeping
+    /// their own first-seen order relative to each other.
+    func testAnAppWithNoStoredOrderSortsAfterEveryAppThatHasOne() {
+        var m = threeBundledApps()
+        m.apply(.appOrderChanged([Self.bea]))
+        XCTAssertEqual(appNames(m), ["Bea", "Ada", "Cyd"])
+    }
+
+    /// **A nil from the world is never guessed at, applied to ordering.** Rue has no bundle
+    /// identifier — a real state for an unbundled process — and it was seen *first*, so anything that
+    /// gave an unidentifiable app a low rank would put it in front of the app the user pinned.
+    ///
+    /// The second half pins the ingest sanitiser: this list arrives from `UserDefaults`, which the
+    /// user can edit, and a duplicate would hand two apps the same rank — a non-deterministic sort
+    /// between them, which is the exact reshuffle I5 forbids, arriving through a data file.
+    func testAnAppWithNoBundleIdentifierNeverSortsFirst() {
+        var m = model([
+            discovered(9, "Rue", 901),
+            discovered(1, "Ada", 101), identified(1, Self.ada),
+            .onScreenSnapshot([tag(901, 1), tag(101, 1)]),
+        ])
+        XCTAssertEqual(appNames(m), ["Rue", "Ada"], "first-seen, before any order is stored")
+        m.apply(.appOrderChanged([Self.ada]))
+        XCTAssertEqual(appNames(m), ["Ada", "Rue"], "no identifier ⇒ unpinned, never first")
+
+        m.apply(.appOrderChanged(["", Self.ada, Self.ada, Self.bea, ""]))
+        XCTAssertEqual(m.appOrder, [Self.ada, Self.bea], "empties and duplicates never reach a rank")
+    }
+
+    /// §11b's live-model rule. The drop is computed from **two app identities**, so a window — or a
+    /// whole app — arriving while the user's finger is down cannot move where the drop lands. The
+    /// assertion is that the same press produces the same relative placement before and after an
+    /// insert that shifts every index on the bar.
+    func testAMidDragInsertDoesNotChangeTheDropTarget() {
+        var m = threeBundledApps()
+        // The user presses Cyd and drags it onto Ada.
+        let before = m.appOrder(moving: 3, onto: 1)
+        XCTAssertEqual(before, [Self.cyd, Self.ada, Self.bea])
+
+        // Mid-drag: a fourth app launches and opens a window.
+        m.apply(discovered(4, "Dot", 401))
+        m.apply(identified(4, "com.test.dot"))
+        m.apply(.onScreenSnapshot([tag(101, 1), tag(201, 1), tag(301, 1), tag(401, 1)]))
+
+        let after = m.appOrder(moving: 3, onto: 1)
+        XCTAssertEqual(after, [Self.cyd, Self.ada, Self.bea, "com.test.dot"])
+        XCTAssertEqual(
+            after?.prefix(3).map { $0 }, before,
+            "the insert appends; it must not reorder the three apps the drag is about")
+
+        m.apply(.appOrderChanged(after ?? []))
+        XCTAssertEqual(appNames(m), ["Cyd", "Ada", "Bea", "Dot"])
+    }
+
+    /// Dragging rightwards lands *after* the app dropped on and leftwards lands *before* it, which is
+    /// the only convention where dragging an app past its neighbour and back is a round trip.
+    func testDragDirectionDecidesWhichSideOfTheTargetTheAppLandsOn() {
+        var m = threeBundledApps()
+        XCTAssertEqual(m.appOrder(moving: 1, onto: 3), [Self.bea, Self.cyd, Self.ada],
+                       "Ada dragged right onto Cyd lands after it")
+        m.apply(.appOrderChanged([Self.bea, Self.cyd, Self.ada]))
+        XCTAssertEqual(m.appOrder(moving: 1, onto: 3), [Self.bea, Self.ada, Self.cyd],
+                       "and dragging it back left onto Cyd lands before it")
+    }
+
+    /// A drop with nothing to persist is refused outright rather than applied to the bar and lost on
+    /// the next launch: an app with no bundle identifier cannot be named in a stored list.
+    func testADropThatCouldNotBePersistedIsRefused() {
+        let m = model([
+            discovered(9, "Rue", 901),
+            discovered(1, "Ada", 101), identified(1, Self.ada),
+            .onScreenSnapshot([tag(901, 1), tag(101, 1)]),
+        ])
+        XCTAssertNil(m.appOrder(moving: 1, onto: 1), "an app dropped on itself")
+        XCTAssertNil(m.appOrder(moving: 9, onto: 1), "the dragged app has no identifier")
+        XCTAssertNil(m.appOrder(moving: 1, onto: 9), "the target app has no identifier")
+        XCTAssertNil(m.appOrder(moving: 1, onto: 77), "the target app is not in the model")
+    }
+
+    /// §11b acceptance 1 and 4, without a relaunch: the stored list holds no pid, so feeding it back
+    /// into a **fresh model with different pids, discovered in a different order** has to reproduce
+    /// the same bar. This is also the whole reason the order is keyed by bundle identifier.
+    func testTheStoredOrderSurvivesASimulatedRelaunchWithNewPids() {
+        var first = threeBundledApps()
+        let stored = first.appOrder(moving: 3, onto: 1)
+        first.apply(.appOrderChanged(stored ?? []))
+        XCTAssertEqual(appNames(first), ["Cyd", "Ada", "Bea"])
+
+        var second = WindowModel()
+        second.apply(.appOrderChanged(stored ?? []))
+        for event in [
+            discovered(77, "Bea", 771), identified(77, Self.bea),
+            discovered(88, "Cyd", 881), identified(88, Self.cyd),
+            discovered(99, "Ada", 991), identified(99, Self.ada),
+            .onScreenSnapshot([tag(771, 1), tag(881, 1), tag(991, 1)]),
+        ] { second.apply(event) }
+        XCTAssertEqual(appNames(second), ["Cyd", "Ada", "Bea"])
+    }
+
+    /// The half of acceptance 4 that only shows up on the *second* drag: a stored id whose app is not
+    /// running is carried through at its stored position. Drop it and the app loses its slot the
+    /// moment anything else on the bar is moved — silently, and only for a user who had quit it.
+    func testAnOrderEntryForAnAppThatIsNotRunningKeepsItsSlot() {
+        var m = WindowModel()
+        m.apply(.appOrderChanged([Self.ada, Self.bea, Self.cyd]))
+        for event in [
+            discovered(2, "Bea", 201), identified(2, Self.bea),
+            discovered(3, "Cyd", 301), identified(3, Self.cyd),
+            .onScreenSnapshot([tag(201, 1), tag(301, 1)]),
+        ] { m.apply(event) }
+        XCTAssertEqual(appNames(m), ["Bea", "Cyd"], "Ada is pinned but not running")
+        XCTAssertEqual(
+            m.appOrder(moving: 3, onto: 2), [Self.ada, Self.cyd, Self.bea],
+            "Ada keeps its slot although it owns nothing on the bar")
+    }
+
+    /// §11b acceptance 5's live half: an app that launches after a reorder is unpinned, so it goes to
+    /// the end of the bar exactly as first-seen order would put it.
+    func testAnAppLaunchedAfterAReorderStillGoesToTheEndOfTheBar() {
+        var m = threeBundledApps()
+        m.apply(.appOrderChanged([Self.cyd, Self.ada, Self.bea]))
+        m.apply(discovered(4, "Dot", 401))
+        m.apply(identified(4, "com.test.dot"))
+        m.apply(.onScreenSnapshot([tag(101, 1), tag(201, 1), tag(301, 1), tag(401, 1)]))
+        XCTAssertEqual(appNames(m), ["Cyd", "Ada", "Bea", "Dot"])
+    }
+
+    /// **The accepted cost of keying by bundle identifier, written down as an assertion rather than
+    /// left to be found.** A reorder expresses the whole bar's order as identifiers, and an app that
+    /// has none cannot appear in it — so the first drag anywhere on the bar moves such an app behind
+    /// every app that does have one. It is a position, never a disappearance. If this ever matters,
+    /// the fix is a second rank source, not a guessed identifier.
+    func testAReorderCannotPinAnAppWithNoIdentifierAndMovesItAfterThePinnedOnes() {
+        var m = model([
+            discovered(1, "Ada", 101), identified(1, Self.ada),
+            discovered(9, "Rue", 901),
+            discovered(2, "Bea", 201), identified(2, Self.bea),
+            .onScreenSnapshot([tag(101, 1), tag(901, 1), tag(201, 1)]),
+        ])
+        XCTAssertEqual(appNames(m), ["Ada", "Rue", "Bea"])
+        m.apply(.appOrderChanged(m.appOrder(moving: 2, onto: 1) ?? []))
+        XCTAssertEqual(appNames(m), ["Bea", "Ada", "Rue"])
+    }
 }

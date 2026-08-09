@@ -13,16 +13,27 @@ enum WindowMenuAction: Equatable {
     case restartTaskbar
     case quitTaskbar
 
-    func title(appName: String) -> String {
+    /// **The three window actions name the window; the two app actions name the app.** User
+    /// request, and the split in the labels is the split in what the actions do: `Minimize Finder`
+    /// with three Finder windows open reads as "minimize the app", which is not what the row does —
+    /// it minimizes the one window that was right-clicked.
+    ///
+    /// **Recomputed every time a menu opens, and deliberately not cached.** Titles change under us:
+    /// iTerm2's window title carries an animating spinner and rewrites itself about once a second
+    /// (§6.10), so a cached label would be stale on the one app that changes most. Nothing is bound
+    /// to the string — `MenuCommand` carries the wid — so a title that changes between the menu
+    /// opening and the user picking a row cannot make that row act on a different window.
+    func title(appName: String, windowTitle: String) -> String {
         switch self {
-        case .minimize: return "Minimize"
-        case .restore: return "Restore"
-        case .close: return "Close"
-        // §9: the button route cannot *report* fullscreen state, so a static label is the
-        // honest one. Do not "improve" this to "Exit Full Screen" — that needs the
-        // undocumented `"AXFullScreen"` attribute back, and `kAXFullScreenAttribute` does not
-        // exist (verified: `cannot find 'kAXFullScreenAttribute' in scope`).
-        case .fullScreen: return "Full Screen"
+        case .minimize: return "Minimize\(quotedWindow(windowTitle, appName))"
+        case .restore: return "Restore\(quotedWindow(windowTitle, appName))"
+        case .close: return "Close\(quotedWindow(windowTitle, appName))"
+        // §9: the button route cannot *report* fullscreen state, so the **verb** stays static. Do
+        // not "improve" it to "Exit Full Screen" — that needs the undocumented `"AXFullScreen"`
+        // attribute back, and `kAXFullScreenAttribute` does not exist (verified: `cannot find
+        // 'kAXFullScreenAttribute' in scope`). Naming the window is orthogonal to that and safe:
+        // it says which window the toggle applies to, not which way it will go.
+        case .fullScreen: return "Full Screen\(quotedWindow(windowTitle, appName))"
         case .separator: return ""
         case .hideApp: return "Hide \(appName)"
         // Quit, never Force Quit — §9 leaves the data-loss action out deliberately.
@@ -31,6 +42,35 @@ enum WindowMenuAction: Equatable {
         case .quitTaskbar: return "Quit MyTaskbar"
         }
     }
+}
+
+/// The window's name as a menu label fragment: curly-quoted, middle-truncated, and carrying **its
+/// own leading space** so the degenerate case degrades to a bare `Minimize` rather than to
+/// `Minimize “”` or a row with a trailing space.
+///
+/// U+201C / U+201D, spelled as escapes so the requirement is greppable and cannot be quietly
+/// "corrected" to ASCII quotes by an editor. This is the macOS convention — Finder's
+/// `Compress “file”` — and straight quotes read as code in a menu.
+///
+/// finding 38 already resolves an empty AX title to the app name one layer up (Slack and every
+/// other Electron window arrive here as `Slack`), so the fallback below is the belt to that
+/// braces: only a window with no name *and* an app with no name loses the quoted part entirely,
+/// which is a state no real item reaches — `BarItem.title` is never empty for a window row.
+private func quotedWindow(_ windowTitle: String, _ appName: String) -> String {
+    let name = windowTitle.isEmpty ? appName : windowTitle
+    guard !name.isEmpty else { return "" }
+    return " \u{201C}\(middleTruncated(name))\u{201D}"
+}
+
+/// Middle-truncated to `limit` characters **including the ellipsis**, because the end of a real
+/// title is usually the part that distinguishes it: this machine's own windows include
+/// `Riverbit – API.Clie…` and `#error-awful-arch…`, and head-truncation would leave several menu
+/// rows reading identically. 40 keeps the longest window row about as wide as `Restart MyTaskbar`
+/// plus a word, so one absurd title cannot set the width of the whole menu.
+func middleTruncated(_ text: String, limit: Int = 40) -> String {
+    guard text.count > limit else { return text }
+    let head = (limit - 1) / 2
+    return "\(text.prefix(head))\u{2026}\(text.suffix(limit - 1 - head))"
 }
 
 /// What a picked item does, carried **on the item** rather than in a controller property.

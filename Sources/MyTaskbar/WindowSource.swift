@@ -100,6 +100,18 @@ protocol WindowSource: AnyObject {
     /// `AXUIElementGetPid` — a local struct read, valid even for an element that has died.
     func pid(of element: ElementRef) -> pid_t?
 
+    // MARK: Element writes — §11d / I7, and this is the whole surface
+
+    /// `kAXSize`. **The only call on this seam that mutates another application's window without a
+    /// user action, and there is deliberately no companion that could move one:** I7 says we
+    /// shorten a full-height window overlapping a bar and never reposition it, and with no
+    /// `kAXPosition` setter here that half of the invariant is structural rather than remembered.
+    /// Do not add one.
+    ///
+    /// Width travels with height because AX takes the size as one value, so the caller passes the
+    /// width it just read back unchanged. Nil is success.
+    func setWindowSize(_ element: ElementRef, width: Double, height: Double) -> AXFailure?
+
     // MARK: Window list and displays
 
     /// One `CGWindowListCopyWindowInfo` pass, already through §3.2's predicate. I1: a positive
@@ -108,6 +120,9 @@ protocol WindowSource: AnyObject {
     func displayFrames() -> [DisplayFrame]
     func fullscreenDisplays(_ displays: Set<DisplayNumber>) -> Set<DisplayNumber>
     var mainDisplayID: DisplayNumber { get }
+    /// §11d / I7: the bar's edges per display, and **only for displays that have a bar** — a
+    /// missing entry is what stops auto-resize touching a window on a barless display.
+    var barStrips: [DisplayNumber: BarStrip] { get }
 
     /// I2: one-shot only, never anything that repeats. On the seam so a test owns the clock
     /// instead of sleeping through three real backoffs per app.
@@ -149,6 +164,15 @@ struct RunningApp {
     /// background cost in the app whose one design principle is having none. `attach` needs the
     /// name once per app.
     let name: String?
+    /// M4 (§11b): `bundleIdentifier` — the only app identity that survives a relaunch, and
+    /// therefore the only thing the user's order can be keyed by. **Pids change every launch**, so a
+    /// stored order naming them would be worthless the first time the user rebooted.
+    ///
+    /// Nil from `runningApps` and filled by `runningApp(pid:)`, on exactly the same reasoning as
+    /// `name` above and through exactly the same call. Nil is also a real answer — a process that is
+    /// not bundled has no identifier — and §11b's order simply never names such an app, which ranks
+    /// it as unpinned rather than first.
+    let bundleID: String?
 }
 
 /// An opaque handle to a platform UI element.
@@ -358,7 +382,7 @@ final class RealWindowSource: NSObject, WindowSource {
     var runningApps: [RunningApp] {
         NSWorkspace.shared.runningApplications.map {
             RunningApp(pid: $0.processIdentifier, isTerminated: $0.isTerminated,
-                       isProhibited: $0.activationPolicy == .prohibited, name: nil)
+                       isProhibited: $0.activationPolicy == .prohibited, name: nil, bundleID: nil)
         }
     }
 
@@ -366,7 +390,7 @@ final class RealWindowSource: NSObject, WindowSource {
         guard let app = NSRunningApplication(processIdentifier: pid) else { return nil }
         return RunningApp(pid: pid, isTerminated: app.isTerminated,
                           isProhibited: app.activationPolicy == .prohibited,
-                          name: app.localizedName)
+                          name: app.localizedName, bundleID: app.bundleIdentifier)
     }
 
     func isRunning(pid: pid_t) -> Bool { processIsRunning(pid) }
@@ -458,6 +482,18 @@ final class RealWindowSource: NSObject, WindowSource {
         return pid
     }
 
+    /// §11d / I7. `AXValueCreate` returning nil is not a platform failure worth its own case —
+    /// it can only mean the process is out of memory — so it maps to `.unknown`, i.e. "the write
+    /// did not happen, try again on some later event", which is the safe direction here: the
+    /// caller's ledger then re-attempts once, and never in a loop.
+    func setWindowSize(_ element: ElementRef, width: Double, height: Double) -> AXFailure? {
+        guard let element = element.ax else { return .gone }
+        var size = CGSize(width: width, height: height)
+        guard let value = AXValueCreate(.cgSize, &size) else { return .unknown }
+        guard case .failure(let failure) = axSet(element, kAXSizeAttribute, value) else { return nil }
+        return failure
+    }
+
     // MARK: - Window list and displays
 
     func onScreenWindows() -> [ListedWindow] { filterListedWindows(copyOnScreenWindows()) }
@@ -466,6 +502,11 @@ final class RealWindowSource: NSObject, WindowSource {
     func fullscreenDisplays(_ displays: Set<DisplayNumber>) -> Set<DisplayNumber> {
         fullscreenSpaceDisplays(displays)
     }
+
+    /// Read per pass rather than cached, exactly like `displayFrames()`: the Dock can move and a
+    /// display can be unplugged, and a stale strip would put a window's bottom edge somewhere the
+    /// bar no longer is.
+    var barStrips: [DisplayNumber: BarStrip] { barStripInsets() }
 
     /// I2: one-shot only. Every construct on §3.0's ban list is absent from this app, and the
     /// ban is grep-enforced by §6's criterion 5 — which is why this comment does not spell the

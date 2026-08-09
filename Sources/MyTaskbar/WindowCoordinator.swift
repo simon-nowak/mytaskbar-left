@@ -11,6 +11,32 @@ enum CoordinatorStatus: Equatable {
     case identityUnavailable
 }
 
+/// §11d / **I7's ledger entry: what we asked for, and the geometry the world showed us when we
+/// asked.** Both halves are load-bearing, and the second is the one that stops the loop.
+///
+/// §11d's rule 1 says to record the frame we set and ignore the next resize notification "when it
+/// matches", and **that is not sufficient, which is worth writing down because it is the plan's own
+/// wording.** An app is free to answer a size write with something other than what we asked for:
+/// iTerm2 — the app in the user's original complaint — rounds a window's height to whole character
+/// cells. Its window therefore *still* reaches below the bar after our write, the next pass
+/// computes the same target and writes again, the app rounds again, and MyTaskbar spins forever
+/// writing into another process. Matching on the frame makes it worse rather than better: a
+/// clamped answer never matches, so nothing would ever be suppressed.
+///
+/// This is the guard that actually terminates: **one write per (target, observed geometry).** An
+/// app that clamps is written to twice — once for the geometry we saw, once for the geometry it
+/// chose — and then never again until something outside this app changes that geometry. An app
+/// that refuses outright is written to exactly once.
+///
+/// Keyed by *element* rather than by wid, in `TrackedApp` rather than on the coordinator: elements
+/// are never recycled, so a new window can never inherit a dead sibling's answer the way a reused
+/// `CGWindowID` could (finding 94's keying question, one layer over), and the whole table dies with
+/// its app in finding 33's teardown.
+private struct ResizeAttempt: Equatable {
+    let height: Double
+    let observed: Rect
+}
+
 /// Per-pid AX state. Reference type so a mutation cannot land on a stale dictionary copy.
 /// Main-actor-only by construction: nothing here ever leaves `WindowCoordinator`, which is
 /// why the platform handles behind `ElementRef`/`ObserverRef` not being Sendable never comes up.
@@ -19,6 +45,10 @@ private final class TrackedApp {
     let element: ElementRef
     let observer: ObserverRef
     var name: String
+    /// M4 (§11b). `var` and not `let`: `runningApp(pid:)` can answer nil for the identifier at the
+    /// moment we attach, and an app that stays nil is permanently unpinnable — so `attach` fills it
+    /// in on any later pass that does resolve it. See the assignment there.
+    var bundleID: String?
     /// element → wid, cached at discovery. This cache is mandatory, not an optimisation:
     /// a `kAXUIElementDestroyed` element may not be passed to *any* AX function, so
     /// `_AXUIElementGetWindow` cannot run at destroy time. Do not add a "resolve the wid
@@ -30,12 +60,25 @@ private final class TrackedApp {
     /// notification, which is immediate — so requiring two *consecutive* confirmations delays
     /// nothing a user experiences and makes a transient element swap a complete no-op.
     var reapCandidates: Set<WindowNumber> = []
+    /// §11d / I7: the one auto-resize attempt already made for each of this app's windows. See
+    /// `ResizeAttempt`.
+    var resizeAttempts: [ElementRef: ResizeAttempt] = [:]
+    /// §11d rule 1: windows we have just written a size to, and therefore expect one
+    /// `kAXWindowResized` echo back from. Consumed one-shot by the notification handler, so our own
+    /// write does not feed the debounced pass.
+    /// ponytail: a write the app never answers leaves one stale entry, which swallows one later
+    /// resize notification for that window and costs a display re-tag that any other event
+    /// repairs. Give it a deadline only if that is ever observed.
+    var resizeEchoes: Set<ElementRef> = []
 
-    init(pid: pid_t, element: ElementRef, observer: ObserverRef, name: String) {
+    init(
+        pid: pid_t, element: ElementRef, observer: ObserverRef, name: String, bundleID: String?
+    ) {
         self.pid = pid
         self.element = element
         self.observer = observer
         self.name = name
+        self.bundleID = bundleID
     }
 }
 
@@ -393,7 +436,7 @@ final class WindowCoordinator {
         else { return }
 
         if tracked[pid] == nil {
-            switch makeObserver(pid: pid, name: app.name ?? "Untitled") {
+            switch makeObserver(pid: pid, name: app.name ?? "Untitled", bundleID: app.bundleID) {
             case .success(let observed): tracked[pid] = observed
             case .failure(.unknown): scheduleAttach(pid, attempt: attempt + 1); return
             case .failure(.apiDisabled): teardownAll(); return
@@ -402,6 +445,13 @@ final class WindowCoordinator {
             case .failure(.gone): quarantine(pid, reason: .gone); return
             }
         }
+        // §11b, and it is a repair rather than a tidy-up: an app whose `bundleIdentifier` did not
+        // resolve on the pass that attached it can never be pinned, and — worse — an app the user
+        // *has* pinned would silently lose its slot for the rest of the session. `attach` is
+        // re-entered for a tracked pid by finding 90's rediscovery pass, so this is the one place a
+        // late identifier can land. Only ever filled in, never overwritten: nothing revokes an
+        // app's bundle identifier, and re-reading it would be a second door onto the same slot.
+        if tracked[pid]?.bundleID == nil { tracked[pid]?.bundleID = app.bundleID }
         // AX-readiness edge = first successful subscription (§3.1). Windows that existed
         // before this moment send no kAXWindowCreated, so enumerate now.
         switch discoverWindows(pid: pid) {
@@ -481,7 +531,9 @@ final class WindowCoordinator {
         log.debug("quarantined pid \(pid, privacy: .public): \(String(describing: reason), privacy: .public)")
     }
 
-    private func makeObserver(pid: pid_t, name: String) -> Result<TrackedApp, AXFailure> {
+    private func makeObserver(
+        pid: pid_t, name: String, bundleID: String?
+    ) -> Result<TrackedApp, AXFailure> {
         let observer: ObserverRef
         switch source.createObserver(pid: pid) {
         case .success(let created): observer = created
@@ -498,7 +550,8 @@ final class WindowCoordinator {
             }
         }
         source.activate(observer)
-        return .success(TrackedApp(pid: pid, element: element, observer: observer, name: name))
+        return .success(TrackedApp(
+            pid: pid, element: element, observer: observer, name: name, bundleID: bundleID))
     }
 
     /// finding 33: symmetric teardown. The table is keyed by pid and the entry is removed
@@ -586,6 +639,10 @@ final class WindowCoordinator {
         events += reaped.map { .windowDestroyed(pid: pid, wid: $0) }
         events += discoveries
         events += hiddenResync(pid: pid)
+        // §11b, and it rides *after* the discoveries for the identical reason `hiddenResync` does:
+        // the app group does not exist until `.windowDiscovered` creates it, so an app-level fact
+        // emitted earlier is a silent no-op on the very pass that matters.
+        events += bundleResync(pid: pid)
         emit(events)
         return .success(())
     }
@@ -691,6 +748,21 @@ final class WindowCoordinator {
                 "kAXWindowMoved registration failed for pid \(app.pid, privacy: .public): \(String(describing: failure), privacy: .public) — adopting anyway, display attribution falls back to the tag pass (finding 93)"
             )
         }
+        // §11d rule 3. finding 93 left `kAXWindowResized` out for a reason that is still true — a
+        // resize cannot change which display a window's origin is on — and auto-resize needs it for
+        // a different one: a resize (a green-button zoom, a drag of the bottom edge) is *how* a
+        // window comes to overlap the bar.
+        //
+        // Best-effort like moved, and written out separately rather than folded in with it: the
+        // consequence of a refusal differs (moved costs a late display re-tag, resized costs
+        // auto-resize on that window), so each gets its own line and its own mutation probe. The
+        // rule they share is the one above: never in the all-or-nothing list, or an app whose AX
+        // server refuses a nice-to-have loses every window from the bar.
+        if let failure = source.addNotification(app.observer, element, kAXWindowResizedNotification) {
+            log.notice(
+                "kAXWindowResized registration failed for pid \(app.pid, privacy: .public): \(String(describing: failure), privacy: .public) — adopting anyway, auto-resize will not fire for this window (§11d)"
+            )
+        }
         app.windows.append((element, wid))
         // I3: the only place a title is read at discovery. No subrole read (finding 56).
         return .success(.windowDiscovered(
@@ -789,6 +861,34 @@ final class WindowCoordinator {
         return [hidden ? .appHidden(pid: pid) : .appUnhidden(pid: pid)]
     }
 
+    /// M4 (§11b): the app's bundle identifier, seeded onto the group the same way `isHidden` is —
+    /// **from the world, at discovery, and re-diffed on every later pass**, because no notification
+    /// announces it. It is not read through the seam here: `attach` already paid for it on the one
+    /// call (`runningApp(pid:)`) that §3.1 lets do a bundle lookup, so this is a cached read.
+    ///
+    /// A nil identifier emits **nothing** — that is I1's corollary applied to ordering rather than
+    /// to visibility. An app with no identifier is unpinnable and ranks after every pinned app; an
+    /// app whose identifier merely failed to resolve gets it on the next pass, which is what keeps
+    /// a pinned app's slot from depending on one lookup succeeding.
+    private func bundleResync(pid: pid_t) -> [WindowEvent] {
+        guard let bundleID = tracked[pid]?.bundleID, let group = model.apps[pid],
+              group.bundleID != bundleID
+        else { return [] }
+        return [.appBundleIdentified(pid: pid, bundleID: bundleID)]
+    }
+
+    /// M4 (§11b): the user's order in, from `BarController` — the drop, and the stored list at
+    /// launch. Routed through `emit` and not assigned directly, which buys two things for one line:
+    /// the whole-model comparison there means a drop that changes nothing repaints nothing, and the
+    /// repaint that a drop *does* need is the one every other model change already uses.
+    ///
+    /// `UserDefaults` deliberately does **not** appear in this type. Every platform fact reaches the
+    /// coordinator through `WindowSource`, and a defaults read here would also make the hermetic
+    /// test suite depend on whatever the test runner's own defaults domain happens to hold.
+    func setAppOrder(_ bundleIDs: [String]) {
+        emit([.appOrderChanged(bundleIDs)])
+    }
+
     private func reconcile(_ pid: pid_t) {
         switch discoverWindows(pid: pid) {
         case .failure(.apiDisabled): teardownAll()
@@ -845,7 +945,90 @@ final class WindowCoordinator {
         // not watching. Entering fullscreen almost always activates that app, which reaches
         // this same pass by another route.
         fullscreenDisplays = source.fullscreenDisplays(liveDisplays)
-        emit([.onScreenSnapshot(onScreenTags(source.onScreenWindows(), displays: displays))])
+        // One `CGWindowList` read feeds both halves of this pass, and one attribution rule serves
+        // both: §11d's auto-resize needs exactly the bounds and exactly the display tags the model
+        // needs. A second read, or a second "which display is this on" rule, would be finding 64
+        // and §3.2 respectively, reintroduced.
+        let listed = source.onScreenWindows()
+        let tags = onScreenTags(listed, displays: displays)
+        emit([.onScreenSnapshot(tags)])
+        // After the emit, never before: the model must not wait on a synchronous AX write into
+        // another process, and a write that hangs then costs a late bar rather than a stale one.
+        shortenWindowsUnderTheBar(listed, tags: tags, displays: displays)
+    }
+
+    /// §11d / **I7 — the only place in this app that mutates another application's window with no
+    /// user action.** Read the invariant before changing anything here: *we shorten a full-height
+    /// window overlapping a bar, we never move it, and never more than once per external event.*
+    ///
+    /// Rides the existing debounced pass (finding 87's lesson: one pass, one debounce, and it
+    /// inherits every trigger for free — `kAXWindowCreated`, `kAXWindowMoved`, `kAXWindowResized`,
+    /// app activation, Space change, screen parameters).
+    ///
+    /// **Five gates, each a hazard rather than a nicety:**
+    ///
+    /// 1. **The window's bottom edge already reaches the bar's own bottom edge** — zoomed or
+    ///    full-height. A window the user deliberately placed so it overlaps the bar by a few points
+    ///    is left alone; shoving that one is what makes this feature hated (§11d rule 2). Compared
+    ///    with `>=` and **no tolerance** on purpose: slack widens the set of windows we touch, and
+    ///    the failure mode of exactness is doing nothing.
+    /// 2. **The display has a bar** — a display with no panel has no strip, so nothing there is
+    ///    ever touched.
+    /// 3. **That display's active Space is not a fullscreen one.** §11d does not mention this and it
+    ///    is not optional: a fullscreen window's bounds *are* the display's, so it passes gate 1,
+    ///    and §3.3 hides the bar on exactly that display — we would cut a strip out of a fullscreen
+    ///    video for a bar nobody can see.
+    /// 4. **Height only, downward only.** Nothing here writes `kAXPosition`; the seam has no call
+    ///    that could (`setWindowSize` is its whole write surface), so "never move it" is structural.
+    ///    The second comparison means a bar height that ever reached zero degrades to doing nothing
+    ///    rather than to growing a window.
+    /// 5. **One write per (target, observed geometry)** — `ResizeAttempt`, which is what makes the
+    ///    loop terminate.
+    ///
+    /// Windows with no AX element (Electron, §3.2) are absent from `app.windows` and cannot be
+    /// resized at all. Skipped silently: a log line for them would print on every pass forever.
+    private func shortenWindowsUnderTheBar(
+        _ listed: [ListedWindow], tags: [OnScreenTag], displays: [DisplayFrame]
+    ) {
+        let strips = source.barStrips
+        guard !strips.isEmpty else { return }
+        let onDisplay = Dictionary(tags.map { ($0.wid, $0.displayID) }, uniquingKeysWith: { a, _ in a })
+        let bounds = Dictionary(displays.map { ($0.id, $0.bounds) }, uniquingKeysWith: { a, _ in a })
+        for w in listed {
+            guard let displayID = onDisplay[w.wid], let strip = strips[displayID],
+                  !fullscreenDisplays.contains(displayID), let display = bounds[displayID],
+                  let app = tracked[w.pid],
+                  let element = app.windows.first(where: { $0.wid == w.wid })?.element
+            else { continue }
+            // Both edges in `kCGWindowBounds`' **top-left** space (§3.2): a display's bottom edge is
+            // its `maxY` there, and the bar's two edges are that minus the strip's insets. The
+            // insets crossed the bottom-left/top-left boundary as scalar distances, which is the
+            // only way this comparison can be written without the sign error §3.2 warns about
+            // three times. Never subtract an `NSScreen` value from one of these.
+            let displayBottom = display.y + display.height
+            guard w.bounds.y + w.bounds.height >= displayBottom - strip.bottom else { continue }
+            let height = displayBottom - strip.top - w.bounds.y
+            guard height > 0, height < w.bounds.height else { continue }
+            let attempt = ResizeAttempt(height: height, observed: w.bounds)
+            guard app.resizeAttempts[element] != attempt else { continue }
+            app.resizeAttempts[element] = attempt
+            app.resizeEchoes.insert(element)
+            if let failure = source.setWindowSize(element, width: w.bounds.width, height: height) {
+                // No write happened, so no echo is coming and the expectation would swallow a real
+                // one. Bounded by the ledger above: this logs once per geometry, never per pass.
+                app.resizeEchoes.remove(element)
+                log.notice(
+                    "auto-resize refused by pid \(w.pid, privacy: .public) wid \(w.wid, privacy: .public): \(String(describing: failure), privacy: .public) (§11d)"
+                )
+                continue
+            }
+            // The one audit trail this feature has. It is bounded by the ledger — one line per
+            // window per external geometry change — and it is the only way to tell after the fact
+            // that we altered someone else's window, which is what I7 deserves.
+            log.notice(
+                "auto-resize pid \(w.pid, privacy: .public) wid \(w.wid, privacy: .public): height \(Int(w.bounds.height), privacy: .public) -> \(Int(height), privacy: .public) (§11d)"
+            )
+        }
     }
 
     // MARK: - Notifications in, model out
@@ -893,6 +1076,11 @@ final class WindowCoordinator {
             // inside that window.
             guard let index = app.windows.firstIndex(where: { $0.element == element })
             else { return }
+            // §11d: element-keyed, so this is only housekeeping — nothing can inherit these the way
+            // a recycled wid could. Dropped here rather than left for the app's teardown so a
+            // long-lived app that opens and closes thousands of windows does not accumulate them.
+            app.resizeAttempts.removeValue(forKey: element)
+            app.resizeEchoes.remove(element)
             emit([.windowDestroyed(pid: pid, wid: app.windows.remove(at: index).wid)])
 
         case kAXWindowMiniaturizedNotification:
@@ -911,6 +1099,23 @@ final class WindowCoordinator {
             // finding 93. No model event of its own: the move is entirely a re-attribution, and
             // `onScreenSnapshot` is the one thing that reads bounds. Routed through the existing
             // debounce rather than a new path — finding 87's lesson, one pass, one debounce.
+            scheduleTagPass()
+
+        case kAXWindowResizedNotification:
+            // §11d rules 1 and 3, and the same debounced pass as everything else — no new trigger
+            // set (finding 87).
+            //
+            // **Our own writes arrive here.** `AXUIElementSetAttributeValue` on a window's size
+            // fires this notification, so the echo of a write we just made is consumed instead of
+            // being fed back into the pass that made it: one write per external event rather than
+            // one write per echo.
+            //
+            // Suppression is by **identity, one-shot**, not by comparing the frame we asked for —
+            // see `ResizeAttempt` for why the frame comparison §11d specifies is the unsafe half of
+            // this rule, and for the guard that makes termination hold regardless of how many
+            // echoes an app sends. A user resize that races our echo is swallowed once and costs
+            // nothing but a late display re-tag, which any later pass repairs.
+            guard app.resizeEchoes.remove(element) == nil else { return }
             scheduleTagPass()
 
         default:

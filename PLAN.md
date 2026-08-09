@@ -96,8 +96,20 @@ doors. State them in code as `// invariant Ix:` comments.
   only half the property; **any code that iterates apps while discovering them is defining bar order**, so
   its iteration source is an I5 concern, never an implementation detail.
 - **I7 — We mutate another application's window without user action ONLY to shorten a full-height window
-  overlapping a bar, never to move it, and never more than once per external event.** Added before the code
-  exists (finding 99). Every prior mutation of another process happened in response to an explicit user action —
+  overlapping a bar, never to move it, and never unboundedly: writes per external event must be finite and
+  convergent.** Added before the code existed (finding 99).
+
+  **"Never more than once per external event" was my original wording and it is wrong** — amended because
+  implementation proved it unachievable, not to license sloppiness. An app that **clamps** our write (iTerm2
+  rounds window height to whole character cells — the app in the original complaint) does not land where we
+  asked, so it legitimately needs a second write against the geometry it actually chose. Bounded at **two**
+  writes for such an app, **one** for a well-behaved or a refusing one, and then never again until something
+  outside this app changes that geometry. The property that matters is *convergence*, which "exactly once"
+  accidentally forbade.
+
+  "Never to move" is **structural rather than checked**: the seam exposes exactly one write, `setWindowSize`.
+  There is no position setter anywhere in `Sources/`, so a future author cannot move a window without first
+  adding a seam method. Every prior mutation of another process happened in response to an explicit user action —
   a click or a menu selection. Auto-resize acts on windows the user never touched, on our own schedule. The
   failure mode is not a crash; it is an app that quietly rearranges someone's desktop, which is exactly the kind
   of thing that grows one scope-creep comment at a time.
@@ -434,6 +446,13 @@ transparency. Each re-measures its own cost when it lands.
    `CADisplayLink`. One-shot `asyncAfter` allowed. **The grep must exclude comment lines** — chunk 2's
    first draft failed this criterion and criterion 4 purely on comments *naming* the banned tokens, i.e. a
    gate that fails on its own documentation. Pipe through `grep -v '^\s*//'` or equivalent.
+5a. **`kCGWindowName` appears nowhere in `Sources/`**, same grep discipline. *Added because a source comment
+   already asserted that §6 enforced this and §6 did not. A comment claiming a gate that does not exist is worse
+   than no comment — the next reader trusts a guard that isn't there. The behaviour was already correct (zero
+   hits); now the claim is true.*
+5b. **No `withAlphaComponent` in code** — §11a's rule that a semantic colour must never have an alpha applied to
+   it, made checkable rather than advisory. Dark-aqua semantics are routinely white-at-low-alpha, so this
+   *inverts* them; it shipped a minimized chip as the brightest thing on the bar.
 6. Reducer tests (pure; **no AX types in scope, per I6**): event sequence ⇒ expected ordered model;
    junk-filter predicate over sample `CGWindowList` dictionaries; **a minimized window survives a
    Space-change round trip *and is attributed to exactly one display*** (52 — v5 asserted survival but
@@ -1101,17 +1120,43 @@ built.)*
 
 ### Auto-resize — the four rules, each of which is a real hazard
 
-**1. Suppress our own notifications or it is an infinite loop (finding 97 — the hazard above all others).**
-`AXUIElementSetAttributeValue` on a window's size fires `kAXWindowResized`, which routes into the debounced pass,
-which resizes again. **Record the frame we set and ignore the next resize notification for that window when it
-matches.** Without this, the app spins forever writing into another process — in the project whose one surviving
-design principle is having no background cost.
+**1. Bound the writes, don't just suppress the echo — the original rule was insufficient AND its literal form made
+the real case worse.** Corrected after implementation; this is the third time a fix specified here turned out to be a
+no-op, and the first where the *test* for it would also have been vacuous.
+
+- **The echo suppression I specified is unobservable for a well-behaved app.** After our write, the window's bottom
+  sits at the bar's top, so the trigger is arithmetically false on the next pass. Delete the suppression entirely and
+  **no second resize occurs** — so a loop test built on a well-behaved app **passes against the deleted guard**. That
+  is a green test proving nothing.
+- **The loop only exists for an app that doesn't land where we asked.** iTerm2 — *the app in the original bug
+  report* — rounds height to whole character cells, so it still overlaps after our write, the next pass recomputes
+  the same target, and we write again, forever.
+- **And "ignore the next notification *when it matches*" makes precisely that case worse:** a clamped answer never
+  matches the frame we set, so nothing is ever suppressed. Identity-based suppression alone doesn't save it either —
+  AX guarantees no echo count, and with two echoes per write the second re-enters the pass unbounded.
+
+**What is required:** a `ResizeAttempt` ledger of **one write per (target height, observed geometry)**, keyed by
+element. A clamping app is written twice — once for the geometry we saw, once for the geometry it chose — then never
+again until something outside that app changes it. A refusing app is written **once, ever**. Keep the echo
+suppression as well (it holds one external event to one write and one pass in the common case), but it is the
+ledger, not the suppression, that makes this terminate.
 
 **2. Only shorten windows that already reach the screen bottom, and ONLY ever shorten (finding 98).** The entire
 difference between "Windows-like" and "fights the user constantly" is the trigger condition:
-- Act only when the window's bottom edge is at or below the **display** bottom, i.e. zoomed or full-height. A window
-  the user deliberately placed so it overlaps the bar by a few points **must be left alone** — shoving that one is
-  what makes this feature hated.
+- Act only when the window's bottom edge is at or below **the bar's own bottom edge**, i.e. zoomed or full-height. A
+  window the user deliberately placed so it overlaps the bar by a few points **must be left alone** — shoving that one
+  is what makes this feature hated. `>=` with **no tolerance**, deliberately: slack widens the set of windows we
+  touch, and the failure mode of exactness is doing nothing.
+
+  *Corrected from "the **display** bottom", which is a silent no-op with a bottom-edge Dock: the Dock reserves D
+  points, so a zoomed window's bottom sits at `displayBottom − D`, the rule never fires, and the bar (above the Dock)
+  covers content with nothing to fix it. Identical to the old wording on this machine — measured inset 0.0 on all
+  three displays, Dock on the left — and correct with a bottom Dock. The finding 17/69 family again: the Dock's
+  position keeps mattering to rules written as if it didn't.*
+- **Never touch a window on a display whose bar is hidden for fullscreen.** Omitted originally, and without it the
+  feature is **actively destructive**: a fullscreen window's bounds *are* the display's, so it passes the full-height
+  trigger — while §3.3 hides the bar on that very display. Uncorrected, we cut 30 pt out of a fullscreen video for a
+  bar nobody can see.
 - **Shorten, never move.** Reduce the height so the bottom edge sits at the bar's top. Repositioning is far more
   disorienting than shortening, and is not what was asked for.
 - Only windows on a display that actually has a bar.
