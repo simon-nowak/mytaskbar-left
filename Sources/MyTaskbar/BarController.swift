@@ -1,0 +1,453 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import os
+
+/// The model's one outbound edge.
+///
+/// §8's chunk-3 contract names `bars(mainDisplayID:liveDisplays:)` as the render *input* but
+/// names no change *signal*, and none existed: `WindowCoordinator.emit` logged and returned.
+/// Nothing else can supply it — I2 bans polling, and `kAXWindowCreated` / `kAXTitleChanged` /
+/// `kAXUIElementDestroyed` reach only the coordinator's observer. So this is a single
+/// optional closure, fired from `emit()` at the exact point the coordinator has already
+/// proved the model changed. It stays UI-free so `WindowCoordinator` keeps knowing nothing
+/// about panels.
+@MainActor
+enum ModelBroadcast {
+    static var didChange: (@MainActor () -> Void)?
+}
+
+/// Owns one panel per display and turns `WindowModel` into pixels. No timers, no polling:
+/// every entry point here is a notification, a one-shot `asyncAfter`, or a click.
+///
+/// `@MainActor` on the type, not on the members: everything it touches — `NSScreen`,
+/// `NSPanel`, `AXUIElement`, `ModelBroadcast` — is main-isolated already, and `NSObject`
+/// brings no isolation of its own. Annotating the members instead would leave the stored
+/// properties nonisolated and re-open every diagnostic one call site at a time.
+@MainActor
+final class BarController: NSObject {
+    private let coordinator: WindowCoordinator
+    /// finding 36: keyed by display id and **never destroyed and recreated**.
+    /// `didChangeScreenParameters` also fires on EDR headroom changes, which HDR video does
+    /// continuously — destroy/recreate would tear down and rebuild three panels in bursts
+    /// during video playback.
+    private var panels: [DisplayNumber: BarPanel] = [:]
+    /// The subset of `panels` that currently has a display attached. Not `panels.keys`:
+    /// because a panel outlives its display, passing raw keys as `liveDisplays` would keep
+    /// asserting an unplugged display and strand every window cached on it — the exact I1
+    /// door the parameter exists to close.
+    private var liveDisplays: Set<DisplayNumber> = []
+    private var placeToken = 0
+    private let log = Logger(subsystem: "local.mytaskbar", category: "bar")
+
+    init(coordinator: WindowCoordinator) {
+        self.coordinator = coordinator
+        super.init()
+    }
+
+    func start() {
+        ModelBroadcast.didChange = { [weak self] in self?.refresh() }
+        // Posted by NSApplication, not NSWorkspace. Selector-based like the coordinator's,
+        // which keeps AppKit's non-Sendable Notification out of a @Sendable closure.
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(screenParametersDidChange),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(didWake),
+            name: NSWorkspace.didWakeNotification, object: nil)
+        // finding 40: with dirty-rect-only redraws there is otherwise no trigger, and the
+        // bars would keep light colours on a dark desktop until something unrelated
+        // repainted. `BarView.viewDidChangeEffectiveAppearance` covers the same ground with
+        // AppKit's own hook; both invalidations are idempotent.
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(themeDidChange),
+            name: NSNotification.Name("AppleInterfaceThemeChangedNotification"), object: nil)
+        place()
+    }
+
+    // MARK: - Placement
+
+    @objc private func screenParametersDidChange() {
+        schedulePlace()
+    }
+
+    @objc private func didWake() {
+        place()
+        // finding 35: the wake notification *precedes* the display layout change, so one
+        // extra one-shot pass afterwards. I2 permits one-shot; nothing here repeats.
+        after(0.75) { [weak self] in self?.place() }
+    }
+
+    private func schedulePlace() {
+        placeToken += 1
+        let token = placeToken
+        after(0.25) { [weak self] in
+            guard let self, token == self.placeToken else { return }
+            self.place()
+        }
+    }
+
+    private func place() {
+        var live: Set<DisplayNumber> = []
+        for screen in NSScreen.screens {
+            guard let id = screen.barDisplayID else { continue }
+            live.insert(id)
+            let frame = BarPanel.frame(for: screen)
+            if let panel = panels[id] {
+                // finding 36: move only on a real difference. An EDR headroom change posts
+                // the same notification with identical geometry, and this is where that
+                // storm stops.
+                if panel.frame != frame { panel.setFrame(frame, display: false) }
+                if !panel.isVisible { panel.orderFront(nil) }
+            } else {
+                let panel = BarPanel(frame: frame)
+                panel.bar.onClick = { [weak self] item in self?.handleClick(item) }
+                panel.bar.onMenu = { [weak self] item in self?.makeMenu(for: item) }
+                panels[id] = panel
+                panel.orderFront(nil)
+                log.notice("panel created for display \(id) w=\(Int(frame.width))")
+            }
+        }
+        // A display that comes back finds its panel with level, all-Spaces membership and
+        // stationary behaviour intact, and only needs ordering in again.
+        for (id, panel) in panels where !live.contains(id) { panel.orderOut(nil) }
+        liveDisplays = live
+        refresh()
+    }
+
+    // MARK: - Render
+
+    private func refresh() {
+        let status = coordinator.status
+        // ponytail: computed even for the two single-item states, where `barItems` then throws
+        // it away. One wasted O(windows) pass on a status change — a rare event — beats a
+        // second place where the finding-71 status branch has to be got right.
+        let modelBars = coordinator.model.bars(
+            mainDisplayID: CGMainDisplayID(), liveDisplays: liveDisplays)
+
+        var pids: Set<pid_t> = []
+        // §3.3: per display, never globally (finding 32) — with separate Spaces per display, a
+        // global rule blanks the other two bars while the user is fullscreen on one. Applied
+        // here rather than on a Space notification of its own because `refresh()` is the one
+        // thing every trigger already ends at, including `place()` — so a panel created or
+        // re-ordered for a display that is *currently* fullscreen gets the right alpha without
+        // a second code path.
+        let fullscreen = coordinator.fullscreenDisplays
+        for (id, panel) in panels {
+            panel.setHidden(fullscreen.contains(id))
+            // §5 / F8: one item on *every* bar while untrusted, never three empty ones. A
+            // revoked grant must not look like a crash.
+            let items = barItems(status: status, apps: modelBars[id] ?? [])
+            pids.formUnion(items.map(\.pid))
+            panel.bar.update(items)
+        }
+        AppIconCache.keep(pids)
+    }
+
+    @objc private func themeDidChange() {
+        for panel in panels.values { panel.bar.setNeedsDisplay(panel.bar.bounds) }
+    }
+
+    // MARK: - Click (§5)
+
+    private func handleClick(_ item: BarItem) {
+        switch item.kind {
+        case .grantAccess:
+            // finding 67: the prompt alone is a dead end. macOS shows it **once per app** and
+            // `beginIfTrusted()` already spent it at launch, so a user who dismissed it would
+            // click this — the only thing between them and a working app — and get nothing,
+            // forever. The prompt stays first for the genuinely-not-yet-prompted path; the
+            // pane is the fallback that always works. The coordinator's
+            // `com.apple.accessibility.api` watcher picks the grant up live, so no relaunch.
+            if !AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary),
+               let pane = URL(string:
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                NSWorkspace.shared.open(pane)
+            }
+        case .disabled:
+            break
+        case .window(let wid):
+            raiseOrMinimize(wid: wid, pid: item.pid, modelSaysMinimized: item.isMinimized)
+        }
+    }
+
+    /// §5's click behaviour: **two mutually exclusive branches, not a sequence.** Written as a
+    /// numbered list it read as "…and then minimize it", which minimizes every window you
+    /// click.
+    ///
+    /// invariant I4 holds structurally rather than by care: the panel is
+    /// `.nonactivatingPanel`, so MyTaskbar never becomes the active application, and
+    /// `app.activate()` is what makes the *clicked* window's app frontmost.
+    private func raiseOrMinimize(wid: WindowNumber, pid: pid_t, modelSaysMinimized: Bool) {
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return }
+        let appElement = AXUIElementCreateApplication(pid)
+
+        // §8's contract: there is no focus flag in the model, deliberately. Read
+        // `kAXFocusedWindow` on the app *now* — authoritative — rather than caching something
+        // that goes stale between events.
+        var focused: AXUIElement?
+        if case .success(let element) =
+            axValue(appElement, kAXFocusedWindowAttribute) as Result<AXUIElement, AXFailure> {
+            focused = element
+        }
+        var focusedWid: WindowNumber?
+        if let focused, case .success(let resolved) = axWindowNumber(focused) {
+            focusedWid = resolved
+        }
+
+        // Only resolves the element the slow way when the click is *not* on the focused
+        // window, which is the common minimize case.
+        let target = focusedWid == wid ? focused : axWindow(wid: wid, of: appElement)
+        // Read live, same reasoning as focus: a dropped `kAXWindowMiniaturized` would
+        // otherwise make the first click on a restored-looking window do nothing.
+        let minimized = target.flatMap { axBool($0, kAXMinimizedAttribute) } ?? modelSaysMinimized
+
+        // §5 says "if the clicked window is already focused ⇒ minimize", and taken literally
+        // that is wrong: an app answers `kAXFocusedWindow` while it is in the *background*,
+        // so clicking a background app's front window would minimize the very window the
+        // user was trying to raise. "Already focused" has to mean frontmost app *and* its
+        // focused window — which is also exactly the pair §6.3 asserts.
+        let isFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        if let target, isFrontmost, focusedWid == wid, !minimized, !app.isHidden {
+            report(axSet(target, kAXMinimizedAttribute, kCFBooleanTrue), "click minimize")
+            return
+        }
+
+        if app.isHidden { app.unhide() }
+        if let target {
+            // `kAXRaiseAction` does **not** clear the minimized flag, and restoring a
+            // minimized window is the single thing a taskbar exists for.
+            if minimized {
+                report(axSet(target, kAXMinimizedAttribute, kCFBooleanFalse), "click restore")
+            }
+            report(axPerform(target, kAXRaiseAction), "click raise")
+        }
+        // §3.2: an Electron window has no AX element at all — degrade to focusing the app
+        // rather than doing nothing. Cross-app activation is advisory on macOS 14+; if this
+        // is ever observed not to move focus, the escape hatch is AltTab's private
+        // `_SLPSSetFrontProcessWithOptions`, and it is not to be reached for before then.
+        app.activate()
+    }
+
+    /// Chunk 3 re-resolves the element from `kAXWindows` at click time instead of reaching
+    /// into the coordinator's element→wid cache. A click is a human-scale event, so a handful
+    /// of AX round trips is free, and it keeps the contract one-way: chunk 3 is handed data,
+    /// never AX handles.
+    private func axWindow(wid: WindowNumber, of appElement: AXUIElement) -> AXUIElement? {
+        guard case .success(let elements) =
+            axValue(appElement, kAXWindowsAttribute) as Result<[AXUIElement], AXFailure>
+        else { return nil }
+        return elements.first {
+            guard case .success(let resolved) = axWindowNumber($0) else { return false }
+            return resolved == wid
+        }
+    }
+
+    // MARK: - Context menu (§9)
+
+    /// Called from `BarView.menu(for:)`; `item` is nil for empty bar space.
+    private func makeMenu(for item: BarItem?) -> NSMenu? {
+        // invariant I4, checked by mechanism and not by eye (§9.2). This pairs with the
+        // reading in `menuDidClose`. A context menu is the one UI element that conventionally
+        // *does* activate its owner, and the reason to expect otherwise here — `NSStatusItem`
+        // menus in `LSUIElement` apps don't activate theirs — is an analogy, not a citation.
+        log.notice("menu opening; frontmost=\(self.frontmostName(), privacy: .public)")
+
+        guard let item, case .window(let wid) = item.kind else {
+            return buildMenu([.quitTaskbar], appName: "", wid: 0, pid: 0)
+        }
+        let appName = NSRunningApplication(processIdentifier: item.pid)?.localizedName
+            ?? item.title
+        let target = axWindow(wid: wid, of: AXUIElementCreateApplication(item.pid))
+        // Read live rather than trusting the model's flag, for the same reason the click path
+        // does: a dropped `kAXWindowMiniaturized` would otherwise put the wrong label on the
+        // one item whose whole job is to reflect state.
+        let minimized = target.flatMap { axBool($0, kAXMinimizedAttribute) } ?? item.isMinimized
+        let actions = contextMenuActions(
+            kind: item.kind,
+            hasWindowElement: target != nil,
+            isMinimized: minimized,
+            hasMinimizeButton: target.map { hasButton(kAXMinimizeButtonAttribute, of: $0) } ?? false,
+            hasCloseButton: target.map { hasButton(kAXCloseButtonAttribute, of: $0) } ?? false,
+            hasFullScreenButton: target.map { hasButton(kAXFullScreenButtonAttribute, of: $0) } ?? false
+        )
+        return buildMenu(actions, appName: appName, wid: wid, pid: item.pid)
+    }
+
+    /// The documented check §9 chose over an undocumented state read: no button, no item.
+    /// finding 80 generalised it — Minimize/Restore is gated the same way, through this same
+    /// call, because a *documented structural* attribute is the one thing on a lying window
+    /// that told the truth.
+    private func hasButton(_ attribute: String, of window: AXUIElement) -> Bool {
+        if case .success = axValue(window, attribute) as Result<AXUIElement, AXFailure> {
+            return true
+        }
+        return false
+    }
+
+    private func buildMenu(
+        _ actions: [WindowMenuAction], appName: String, wid: WindowNumber, pid: pid_t
+    ) -> NSMenu {
+        let menu = NSMenu()
+        menu.delegate = self
+        for action in actions {
+            guard action != .separator else { menu.addItem(.separator()); continue }
+            let mi = NSMenuItem(
+                title: action.title(appName: appName),
+                action: #selector(performMenuCommand(_:)),
+                keyEquivalent: ""
+            )
+            mi.target = self
+            mi.representedObject = MenuCommand(action: action, wid: wid, pid: pid)
+            menu.addItem(mi)
+        }
+        return menu
+    }
+
+    /// **The menu acts; the model observes.** Every branch is one AX call or one
+    /// `NSRunningApplication` call, and nothing here writes to the model — the bar updates
+    /// only when the resulting `kAXWindowMiniaturized` / `kAXUIElementDestroyed` /
+    /// `didTerminateApplication` notification arrives.
+    ///
+    /// invariant I1, and the case that makes this a requirement rather than a preference:
+    /// **Close on a document with unsaved changes.** The app raises a save sheet and the window
+    /// does *not* close, so no `kAXUIElementDestroyed` ever arrives — an optimistic removal
+    /// would delete a live window from the bar with nothing able to bring it back. That is the
+    /// *common* outcome of Close in an editor, and `terminate()` has the identical shape. If the
+    /// latency ever reads badly the upgrade path is a **visual** pending state (dim the item),
+    /// never a speculative model write.
+    @objc private func performMenuCommand(_ sender: NSMenuItem) {
+        guard let command = sender.representedObject as? MenuCommand else { return }
+        // Our own two items first: they carry a pid only incidentally, so they must not go
+        // through the target-app guard below.
+        switch command.action {
+        case .quitTaskbar: NSApp.terminate(nil); return
+        case .restartTaskbar: restartSelf(); return
+        default: break
+        }
+        // The app can have quit while the menu was open (finding 74's app-level twin).
+        guard let app = NSRunningApplication(processIdentifier: command.pid) else { return }
+
+        switch command.action {
+        case .hideApp:
+            // finding 81: **the result is not a failure signal and is deliberately unread.**
+            // Measured: `hide()` returns `false` while the app does hide (`isHidden == true`
+            // a moment later), and `unhide()` does the same. Logging `false` as "refused" would
+            // cry wolf on every single Hide. Left ungated for the same reason — there is no
+            // reliable predicate for "hide will work", and a Hide that no-ops is far more
+            // benign than the Minimize finding 80 gates.
+            app.hide()
+            return
+        case .quitApp:
+            // `terminate()`, **never** `forceTerminate()`: an unsaved document must get its
+            // save sheet, and Force Quit one pixel from Quit is a data-loss action.
+            if !app.terminate() { log.notice("menu quit pid \(command.pid) refused") }
+            return
+        default:
+            break
+        }
+
+        // finding 74: right-click → menu opens → the window dies → the user picks Close. The
+        // element is resolved *now*, and a missing one is a silent no-op rather than an error.
+        guard let window = axWindow(wid: command.wid, of: AXUIElementCreateApplication(command.pid))
+        else { return }
+
+        switch command.action {
+        case .minimize:
+            report(axSet(window, kAXMinimizedAttribute, kCFBooleanTrue), "minimize")
+        case .restore:
+            // Un-hide **first**, and only on this direction: clearing `kAXMinimized` on a
+            // window whose app is Cmd-H'd un-minimizes something that stays invisible, so the
+            // item visibly does nothing. finding 75 makes Minimize/Restore a deliberate
+            // duplicate of the left-click path precisely so a divergence like this surfaces —
+            // `raiseOrMinimize` unhides on the same branch, and the two must stay in step.
+            if app.isHidden { app.unhide() }
+            report(axSet(window, kAXMinimizedAttribute, kCFBooleanFalse), "restore")
+        // `kAXCloseAction` does not exist; the close box is the documented route, and §9 picked
+        // the same shape for fullscreen so both are one call through one helper.
+        case .close:
+            press(kAXCloseButtonAttribute, of: window, label: "close")
+        case .fullScreen:
+            press(kAXFullScreenButtonAttribute, of: window, label: "fullscreen")
+        case .separator, .hideApp, .quitApp, .restartTaskbar, .quitTaskbar:
+            break
+        }
+    }
+
+    /// finding 84. A detached `/bin/sh` child, because `NSWorkspace.openApplication` is async and
+    /// our own termination would cancel it.
+    ///
+    /// **The child waits for our pid to exit** (5 s cap) instead of guessing with `sleep 1`, and
+    /// that is what removes the `open` vs `open -n` decision: in the normal case we are gone
+    /// before it runs, so plain `open` launches a fresh instance. If termination stalls, the loop
+    /// caps out and `open` merely *activates* the still-running instance — "restart didn't
+    /// restart", which is visible and harmless.
+    ///
+    /// **`-n` is deliberately absent, and the wait loop is what makes that safe.** Do not "fix"
+    /// the bare `open` by adding `-n`: that makes two taskbars across three displays
+    /// *structurally possible*, and it would happen precisely when termination is misbehaving,
+    /// which is the worst moment to double the UI. Without `-n` it is impossible.
+    ///
+    /// The bundle path is `$0` and the pid is `$1` — passed as arguments, never interpolated
+    /// into the script.
+    private func restartSelf() {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sh")
+        child.arguments = [
+            "-c",
+            "n=0; while kill -0 \"$1\" 2>/dev/null && [ $n -lt 50 ]; do sleep 0.1; n=$((n+1)); done; exec /usr/bin/open \"$0\"",
+            Bundle.main.bundlePath,
+            String(ProcessInfo.processInfo.processIdentifier),
+        ]
+        do {
+            try child.run()
+        } catch {
+            // Terminating after a failed spawn would leave the user with no taskbar and no way
+            // back short of Finder. Staying up is strictly better than a one-way trip.
+            log.error("restart: relaunch helper did not spawn: \(error.localizedDescription, privacy: .public)")
+            return
+        }
+        log.notice("restart: helper spawned, terminating")
+        NSApp.terminate(nil)
+    }
+
+    private func press(_ buttonAttribute: String, of window: AXUIElement, label: String) {
+        // A window that stopped offering the button between menu build and pick is the same
+        // silent no-op as a dead one.
+        guard case .success(let button) = axValue(window, buttonAttribute)
+            as Result<AXUIElement, AXFailure> else { return }
+        report(axPerform(button, kAXPressAction), label)
+    }
+
+    /// §9's error rule in one place. `.gone` is silent: `invalidUIElement` means the window is
+    /// already closed, which is what the user wanted. `.unknown` — chiefly `cannotComplete` —
+    /// means the app is busy: log once, do not retry, and do not remove the item.
+    /// ponytail: `.apiDisabled` is logged, not routed to teardown. The coordinator reaches the
+    /// same conclusion on its next AX read, which any app activation triggers; add a path here
+    /// only if a revoked grant is ever observed to leave stale bars for more than a click.
+    private func report(_ result: Result<Void, AXFailure>, _ label: String) {
+        guard case .failure(let failure) = result, failure != .gone else { return }
+        log.notice(
+            "menu \(label, privacy: .public) failed: \(String(describing: failure), privacy: .public)"
+        )
+    }
+
+    private func frontmostName() -> String {
+        NSWorkspace.shared.frontmostApplication?.localizedName ?? "nil"
+    }
+}
+
+/// The second half of I4's mechanical check (§9.2): the menu is AppKit's to track, so its
+/// dismissal is only observable through the delegate.
+extension BarController: NSMenuDelegate {
+    func menuDidClose(_ menu: NSMenu) {
+        log.notice("menu closed; frontmost=\(self.frontmostName(), privacy: .public)")
+    }
+}
+
+/// I2: one-shot only, never anything that repeats.
+/// ponytail: `WindowCoordinator` has a private three-line twin. Two copies of three lines
+/// beats a shared utility file; fold them together if a third caller ever appears.
+private func after(_ seconds: Double, _ body: @escaping @MainActor @Sendable () -> Void) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { MainActor.assumeIsolated(body) }
+}

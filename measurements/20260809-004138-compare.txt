@@ -1,0 +1,29 @@
+=== quit-1 (12 samples, warm-up sample discarded) ===
+-- WindowServer: samples=12 p25/median/p75=1.20/1.45/2.10% min=1.1% max=2.9% --
+-- Taskbar: not running --
+-- ambient: top 3 CPU consumers (last sample) --
+     ffmpeg               97.6%
+     spotlightknowled     75.1%
+     BiomeAgent           40.5%
+
+=== original-running (12 samples, warm-up sample discarded) ===
+-- WindowServer: samples=12 p25/median/p75=1.30/1.50/1.60% min=1.3% max=3.2% --
+-- Taskbar: samples=12 p25/median/p75=0.40/1.00/1.00% min=0.2% max=1.5% --
+-- ambient: top 3 CPU consumers (last sample) --
+     ffmpeg               99.9%
+     backupd              62.1%
+     SystemUIServer       42.1%
+
+=== quit-2 (12 samples, warm-up sample discarded) ===
+-- WindowServer: samples=12 p25/median/p75=1.20/1.45/2.00% min=1.1% max=16.6% --
+-- Taskbar: not running --
+-- ambient: top 3 CPU consumers (last sample) --
+     ffmpeg               100.0%
+     backupd              49.8%
+     SystemUIServer       34.4%
+
+=== verdict ===
+WindowServer p25/median/p75 %CPU: quit-1=1.20/1.45/2.10  running=1.30/1.50/1.60  quit-2=1.20/1.45/2.00
+delta (running vs quit): +0.05 pp
+ambient drift (quit-1 vs quit-2): +0.00 pp
+verdict: WITHIN NOISE — effect (+0.05 pp) is smaller than sample dispersion (quit IQR 1.2-2.1, running IQR 1.3-1.6); treat as indicative only, not a measured cost.

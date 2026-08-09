@@ -1,0 +1,29 @@
+=== quit-1 (12 samples, warm-up sample discarded) ===
+-- WindowServer: samples=12 p25/median/p75=40.80/41.65/42.10% min=35.8% max=42.7% --
+-- Taskbar: not running --
+-- ambient: top 3 CPU consumers (last sample) --
+     ffmpeg               99.8%
+     WindowServer         41.9%
+     Docker Desktop H     31.9%
+
+=== original-running (12 samples, warm-up sample discarded) ===
+-- WindowServer: samples=12 p25/median/p75=1.80/2.45/7.10% min=1.6% max=43.5% --
+-- Taskbar: samples=12 p25/median/p75=0.40/0.85/1.00% min=0.2% max=1.2% --
+-- ambient: top 3 CPU consumers (last sample) --
+     backupd              135.3%
+     ffmpeg               98.9%
+     SystemUIServer       32.0%
+
+=== quit-2 (12 samples, warm-up sample discarded) ===
+-- WindowServer: samples=12 p25/median/p75=1.90/2.35/3.10% min=1.7% max=3.7% --
+-- Taskbar: not running --
+-- ambient: top 3 CPU consumers (last sample) --
+     ffmpeg               99.6%
+     iTerm2               50.9%
+     com.docker.backe     36.3%
+
+=== verdict ===
+WindowServer p25/median/p75 %CPU: quit-1=40.80/41.65/42.10  running=1.80/2.45/7.10  quit-2=1.90/2.35/3.10
+delta (running vs quit): -39.20 pp
+ambient drift (quit-1 vs quit-2): -39.30 pp
+verdict: INCONCLUSIVE — ambient load drifted by more than the effect.

@@ -1,0 +1,11 @@
+.build/
+MyTaskbar.app/
+.DS_Store
+*.o
+
+# Measurement summaries (compare/guided verdicts) are the evidence deciding
+# whether this project continues — keep those in version control. Only
+# raw per-sample dumps (`sample` subcommand) are ignored.
+measurements/*
+!measurements/*-compare.txt
+!measurements/*-guided.txt

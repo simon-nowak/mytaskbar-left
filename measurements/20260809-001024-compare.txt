@@ -1,0 +1,29 @@
+=== quit-1 (12 samples, warm-up sample discarded) ===
+-- WindowServer: samples=12 median=40.50% min=34.3% max=42.7% --
+-- Taskbar: not running --
+-- ambient: top 3 CPU consumers (last sample) --
+     ffmpeg               100.2%
+     WindowServer         41.2%
+     top                  17.6%
+
+=== original-running (12 samples, warm-up sample discarded) ===
+-- WindowServer: samples=12 median=42.35% min=35.8% max=43.9% --
+-- Taskbar: samples=12 median=3.05% min=0.9% max=4.5% --
+-- ambient: top 3 CPU consumers (last sample) --
+     ffmpeg               98.3%
+     WindowServer         42.5%
+     top                  17.0%
+
+=== quit-2 (12 samples, warm-up sample discarded) ===
+-- WindowServer: samples=12 median=39.70% min=37.6% max=40.6% --
+-- Taskbar: not running --
+-- ambient: top 3 CPU consumers (last sample) --
+     ffmpeg               100.4%
+     WindowServer         40.3%
+     top                  17.4%
+
+=== verdict ===
+WindowServer median %CPU: quit-1=40.50  original-running=42.35  quit-2=39.70
+original vs quit delta: +1.85 pp
+quit-1 vs quit-2 ambient drift: -0.80 pp
+verdict: original Taskbar.app costs WindowServer roughly +1.85 pp vs quit.

@@ -1,0 +1,29 @@
+=== quit-1 (12 samples, warm-up sample discarded) ===
+-- WindowServer: samples=12 p25/median/p75=1.50/2.20/3.10% min=1.4% max=6.5% --
+-- Taskbar: not running --
+-- ambient: top 3 CPU consumers (last sample) --
+     ffmpeg               99.8%
+     backupd              50.9%
+     SystemUIServer       28.0%
+
+=== original-running (12 samples, warm-up sample discarded) ===
+-- WindowServer: samples=12 p25/median/p75=1.80/2.10/2.30% min=1.6% max=4.1% --
+-- Taskbar: samples=12 p25/median/p75=0.40/1.00/1.10% min=0.3% max=1.5% --
+-- ambient: top 3 CPU consumers (last sample) --
+     ffmpeg               99.0%
+     iTerm2               23.3%
+     kernel_task          18.1%
+
+=== quit-2 (12 samples, warm-up sample discarded) ===
+-- WindowServer: samples=12 p25/median/p75=1.50/1.95/3.00% min=1.4% max=5.6% --
+-- Taskbar: not running --
+-- ambient: top 3 CPU consumers (last sample) --
+     ffmpeg               99.3%
+     backupd              26.7%
+     iTerm2               17.4%
+
+=== verdict ===
+WindowServer p25/median/p75 %CPU: quit-1=1.50/2.20/3.10  running=1.80/2.10/2.30  quit-2=1.50/1.95/3.00
+delta (running vs quit): -0.10 pp
+ambient drift (quit-1 vs quit-2): -0.25 pp
+verdict: INCONCLUSIVE — ambient load drifted by more than the effect.

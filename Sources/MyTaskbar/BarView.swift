@@ -1,0 +1,368 @@
+import AppKit
+import os
+
+/// One drawn button. **Everything that affects the item's appearance lives in here and
+/// nothing else does**, which is what reduces §6.10's dirty-rect rule to a one-line `!=`.
+struct BarItem: Equatable {
+    enum Kind: Equatable {
+        case window(WindowNumber)
+        /// §5 / F8: the single item rendered while the Accessibility grant is missing.
+        case grantAccess
+        /// §4: `_AXUIElementGetWindow` never resolved. One disabled item — there is no
+        /// pid-only degraded mode (finding 43).
+        case disabled
+    }
+
+    let kind: Kind
+    /// Click target and icon identity. 0 for the two single-item states.
+    let pid: pid_t
+    let title: String
+    let isMinimized: Bool
+    /// The owning app is ⌘H-hidden. Dimmed identically to minimized: §11a's table has no row
+    /// for a hidden app, but its windows are just as invisible as a minimized one's, so the bar
+    /// must not draw them as if they were on screen. Carried per item rather than read from the
+    /// app at draw time for the same reason `isFocused` is — see the note below.
+    let isHidden: Bool
+    /// M3 (§11a): the frontmost app's focused window — at most one item on the whole bar.
+    ///
+    /// It lives **here**, and that is a constraint rather than a placement preference:
+    /// `changedBarItems` is exact only because `BarItem` carries everything that affects
+    /// appearance, which is what makes §6.10's one-item invalidation structural. Held anywhere
+    /// else, a focus change would either be invisible to the diff or force it to invalidate
+    /// everything. Why focus is cached at all is on `WindowModel.focusedWid`.
+    ///
+    /// Hover is deliberately *not* here — see `BarView.hoverIndex`.
+    let isFocused: Bool
+    /// Draws the group divider on this item's **own** left edge — inside its own rect, so
+    /// invalidating the item repaints the divider with it.
+    let startsGroup: Bool
+}
+
+/// Pure geometry, free of AppKit state so it can be reasoned about (and asserted) directly.
+enum BarLayout {
+    static let height: CGFloat = 30
+    static let padding: CGFloat = 4
+    static let maxItemWidth: CGFloat = 180
+    /// Icon-only floor.
+    /// ponytail: past this the bar clips rather than scrolling or merging groups. 33 windows
+    /// spread over three displays never reaches it here; add merging when one display does.
+    static let minItemWidth: CGFloat = 28
+
+    /// **Load-bearing for §6.10, not a style choice.** The slot width is a function of the
+    /// item *count* and the bar width and of nothing else — in particular not of the titles.
+    /// iTerm2's window title carries an animating braille spinner and fires
+    /// `kAXTitleChanged` at ~1 Hz permanently; if width tracked the text, every spinner
+    /// frame would reflow and repaint the whole 6400 px bar. A count change is a real change
+    /// and is allowed to reflow.
+    static func slotWidth(count: Int, barWidth: CGFloat) -> CGFloat {
+        guard count > 0 else { return 0 }
+        let available = max(0, barWidth - 2 * padding)
+        return min(maxItemWidth, max(minItemWidth, (available / CGFloat(count)).rounded(.down)))
+    }
+
+    static func itemFrame(_ index: Int, slot: CGFloat, barHeight: CGFloat) -> NSRect {
+        NSRect(x: padding + CGFloat(index) * slot, y: 0, width: slot, height: barHeight)
+    }
+
+    static func itemIndex(atX x: CGFloat, slot: CGFloat, count: Int) -> Int? {
+        guard slot > 0, x >= padding else { return nil }
+        let index = Int((x - padding) / slot)
+        return index < count ? index : nil
+    }
+}
+
+/// The diff. Equal counts mean the geometry is untouched, so only the indices whose drawn
+/// appearance actually differs need invalidating. Unequal counts fall back to "everything",
+/// which the caller turns into a full-bounds redraw — necessary, because a shrink also has
+/// to clear the vacated slots.
+func changedBarItems(from old: [BarItem], to new: [BarItem]) -> [Int] {
+    guard old.count == new.count else { return Array(new.indices) }
+    return new.indices.filter { old[$0] != new[$0] }
+}
+
+/// §5 / F8's two single-item states. File-scope `let`s because `BarItem` is a value: there is
+/// nothing to allocate per refresh.
+let grantAccessItem = BarItem(
+    kind: .grantAccess, pid: 0, title: "Grant Accessibility access",
+    isMinimized: false, isHidden: false, isFocused: false, startsGroup: false
+)
+let identityUnavailableItem = BarItem(
+    kind: .disabled, pid: 0, title: "Window identity unavailable",
+    isMinimized: false, isHidden: false, isFocused: false, startsGroup: false
+)
+
+/// finding 71: **status decides first, and it decides alone.** A non-`.running` status can
+/// never render model items no matter what the model holds — which is what stops a revoked
+/// grant from leaving three bars listing windows that no longer exist. Putting the branch here
+/// rather than in `refresh()` makes that invariant a property of one pure function instead of
+/// something that depends on the order in which the coordinator mutates itself.
+///
+/// invariant I5: inside `.running`, render the order the model hands us. There is deliberately
+/// no sort here.
+func barItems(status: CoordinatorStatus, apps: [BarApp]) -> [BarItem] {
+    switch status {
+    case .untrusted:
+        return [grantAccessItem]
+    case .identityUnavailable:
+        return [identityUnavailableItem]
+    case .idle, .running:
+        return apps.flatMap { app in
+            app.windows.enumerated().map { index, window in
+                BarItem(
+                    kind: .window(window.wid),
+                    pid: app.pid,
+                    title: window.title,
+                    isMinimized: window.isMinimized,
+                    isHidden: app.isHidden,
+                    isFocused: window.isFocused,
+                    startsGroup: index == 0
+                )
+            }
+        }
+    }
+}
+
+/// `NSRunningApplication.icon` is a cross-process lookup; drawing is per dirty rect, so it
+/// would otherwise be paid on every spinner tick. Pruned to the pids actually on a bar, so
+/// a long session does not accumulate an icon per dead process.
+@MainActor
+enum AppIconCache {
+    private static var cache: [pid_t: NSImage] = [:]
+
+    static func icon(for pid: pid_t) -> NSImage? {
+        guard pid > 0 else { return nil }
+        if let hit = cache[pid] { return hit }
+        guard let icon = NSRunningApplication(processIdentifier: pid)?.icon else { return nil }
+        cache[pid] = icon
+        return icon
+    }
+
+    static func keep(_ pids: Set<pid_t>) {
+        guard cache.count > pids.count else { return }
+        cache = cache.filter { pids.contains($0.key) }
+    }
+}
+
+/// One custom view per panel. Draws icon + title per window, grouped by app, in the order it
+/// is handed. No layer tree, no subviews, no `NSVisualEffectView` (§3.3), no animation.
+final class BarView: NSView {
+    var onClick: (@MainActor (BarItem) -> Void)?
+    /// §9. `nil` means empty bar space, which the controller turns into the Quit-MyTaskbar
+    /// menu — the same branch as the two non-window items.
+    var onMenu: (@MainActor (BarItem?) -> NSMenu?)?
+
+    private var items: [BarItem] = []
+    private var slot: CGFloat = 0
+    /// finding 68: the bar width `slot` was computed against. Not redundant with `slot` —
+    /// with few items the slot is clamped to `maxItemWidth`, so a bar growing 1920→2560 px
+    /// keeps the same slot *and* count, and several hundred px of newly exposed bar would
+    /// never be painted. AppKit's own resize invalidation probably hides that, which is
+    /// exactly why not to lean on it: `update` claims to be self-sufficient.
+    private var slotBarWidth: CGFloat = 0
+    /// M3 (§11a): hover is **view state, and that is why it is not on `BarItem`.**
+    /// `changedBarItems` answers one question — "which items did this *model update* change" —
+    /// and the cursor is not a model input. Folding it into `BarItem` would mean every refresh
+    /// re-injecting the hover flag it must not lose, and a mouse move having to travel through
+    /// the reducer to reach a repaint. So hover invalidates its own two rects below and the model
+    /// diff stays exact. Focus is the opposite case for the opposite reason; both are argued
+    /// where they are declared.
+    private var hoverIndex: Int?
+    private var hoverArea: NSTrackingArea?
+    private let font = NSFont.systemFont(ofSize: 11)
+    /// §11a constraint 2: bold must not change layout, and it structurally cannot —
+    /// `BarLayout.slotWidth` takes a count and a bar width and no items at all, so there is no
+    /// path from a glyph width to a frame. Pinned by `testSlotWidthIgnoresTitles`.
+    private let boldFont = NSFont.boldSystemFont(ofSize: 11)
+    private let truncating: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        return style
+    }()
+    private let log = Logger(subsystem: "local.mytaskbar", category: "render")
+
+    /// The panel is opaque and this view fills it, so say so: otherwise AppKit widens every
+    /// dirty rect into "redraw what is behind you too", which is the whole point of §6.10.
+    override var isOpaque: Bool { true }
+
+    /// §3.3: the first click must register while MyTaskbar is inactive. The panel is
+    /// `.nonactivatingPanel`, so without this the click is swallowed as an activation click
+    /// that never happens.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    /// §6.10 in one function. Only the items whose appearance changed are invalidated;
+    /// the full bounds are invalidated only when the geometry genuinely moved.
+    func update(_ new: [BarItem]) {
+        let newSlot = BarLayout.slotWidth(count: new.count, barWidth: bounds.width)
+        let sameGeometry =
+            newSlot == slot && new.count == items.count && bounds.width == slotBarWidth
+        let changed = changedBarItems(from: items, to: new)
+        items = new
+        slot = newSlot
+        slotBarWidth = bounds.width
+
+        guard sameGeometry else {
+            log.debug("invalidate FULL barw=\(Int(self.bounds.width)) items=\(new.count)")
+            setNeedsDisplay(bounds)
+            return
+        }
+        for index in changed {
+            let rect = BarLayout.itemFrame(index, slot: slot, barHeight: bounds.height)
+            log.debug(
+                "invalidate item=\(index) x=\(Int(rect.minX)) w=\(Int(rect.width)) barw=\(Int(self.bounds.width))"
+            )
+            setNeedsDisplay(rect)
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.windowBackgroundColor.setFill()
+        dirtyRect.fill()
+
+        var drawn = 0
+        for index in items.indices {
+            let frame = BarLayout.itemFrame(index, slot: slot, barHeight: bounds.height)
+            guard frame.intersects(dirtyRect) else { continue }
+            draw(items[index], in: frame, hovered: index == hoverIndex)
+            drawn += 1
+        }
+        // Reading this log: AppKit **coalesces several `setNeedsDisplay(rect:)` calls into
+        // their union** before it calls `draw`, so two separated items changing in the same
+        // cycle legitimately report `items=2` and a wide `w=`. That is correct behaviour, not
+        // a dirty-rect violation — do not "fix" it. What would be a violation is `w=` tracking
+        // the whole bar when only one item changed.
+        log.debug(
+            "draw x=\(Int(dirtyRect.minX)) w=\(Int(dirtyRect.width)) barw=\(Int(self.bounds.width)) items=\(drawn)"
+        )
+    }
+
+    private func draw(_ item: BarItem, in frame: NSRect, hovered: Bool) {
+        var chip = frame.insetBy(dx: 1, dy: 3)
+        if item.startsGroup, frame.minX > BarLayout.padding {
+            NSColor.separatorColor.setFill()
+            NSRect(x: frame.minX, y: 6, width: 1, height: frame.height - 12).fill()
+            chip.origin.x += 3
+            chip.size.width -= 3
+        }
+        guard chip.width > 4 else { return }
+
+        let dimmed = item.isMinimized || item.isHidden || item.kind == .disabled
+        // §11a's four states. **Semantic colours only, and never an alpha applied to one** — both
+        // themes then work for free and finding 40's theme trigger keeps applying. Deliberately
+        // *not* literal Luna chrome: the behaviour is XP's (one unmistakable active button), the
+        // finish is native, and a sunken 3-D bevel would look alien on macOS 26. Focus outranks
+        // hover, because the cursor passing over the active window must not erase which window is
+        // active.
+        //
+        // **`dimmed` deliberately has no fill of its own.** §11a's table dims minimized with the
+        // *label* and specifies no fill, so there isn't one. One was tried —
+        // `controlColor.withAlphaComponent(0.45)` — and it was inverted in dark mode: dark aqua's
+        // `controlColor` is white at low alpha, and `withAlphaComponent` **replaces** that alpha
+        // rather than fading the composited colour, so the chip composited to (132,132,132) over a
+        // (30,30,30) bar — brighter than a normal chip's (86,86,86) and the most prominent thing on
+        // the bar, i.e. the exact opposite of dimmed. Correct in light, inverted in dark, which is
+        // how it survived review. `secondaryLabelColor` and the icon fade below are the dimming,
+        // and both are appearance-correct by definition. Do not reintroduce a hand-composited fill.
+        let fill: NSColor =
+            item.isFocused ? .selectedContentBackgroundColor
+            : hovered ? .unemphasizedSelectedContentBackgroundColor
+            : .controlColor
+        fill.setFill()
+        NSBezierPath(roundedRect: chip, xRadius: 4, yRadius: 4).fill()
+
+        var textRect = chip.insetBy(dx: 5, dy: 0)
+        if let icon = AppIconCache.icon(for: item.pid) {
+            let iconRect = NSRect(x: chip.minX + 4, y: chip.midY - 8, width: 16, height: 16)
+            icon.draw(in: iconRect, from: .zero, operation: .sourceOver,
+                      fraction: dimmed && !item.isFocused ? 0.55 : 1)
+            textRect = NSRect(x: iconRect.maxX + 4, y: chip.minY,
+                              width: chip.maxX - iconRect.maxX - 8, height: chip.height)
+        }
+        guard textRect.width > 6 else { return }
+
+        // `alternateSelectedControlTextColor` is the documented partner of
+        // `selectedContentBackgroundColor`; `labelColor` on an accent fill is unreadable in
+        // light mode. `secondaryLabelColor` is the ~60 % dim §11a asks for, by definition.
+        let textColor: NSColor =
+            item.isFocused ? .alternateSelectedControlTextColor
+            : dimmed ? .secondaryLabelColor
+            : .labelColor
+        // Fixed 14 pt line box rather than measuring the string: the measurement would be
+        // paid per item per redraw, and an 11 pt system font never exceeds it. Bold is taller in
+        // no direction that matters here, and it is clipped to the same slot either way.
+        (item.title as NSString).draw(
+            in: NSRect(x: textRect.minX, y: textRect.midY - 7, width: textRect.width, height: 14),
+            withAttributes: [
+                .font: item.isFocused ? boldFont : font,
+                .foregroundColor: textColor,
+                .paragraphStyle: truncating,
+            ]
+        )
+    }
+
+    // MARK: - Hover (§11a)
+
+    /// One tracking area for the whole view, rebuilt whenever AppKit says the geometry moved.
+    ///
+    /// `.activeAlways` is load-bearing rather than defensive: MyTaskbar is never the active
+    /// application (I4), so `.activeInKeyWindow` and `.activeInActiveApp` would deliver nothing,
+    /// ever. `.mouseMoved` is what tracks the item *under* the cursor — enter and exit fire only
+    /// at the view's own edge, and the whole bar is a single view with no subviews (§3.3).
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { setHover(itemIndex(at: event)) }
+    override func mouseMoved(with event: NSEvent) { setHover(itemIndex(at: event)) }
+    override func mouseExited(with event: NSEvent) { setHover(nil) }
+
+    /// Exactly two rects — the item the cursor left and the one it entered — which is the same
+    /// discipline §6.10 imposes on a model change, applied to the one appearance input that does
+    /// not come from the model. An out-of-range index after a shrink simply matches no item, so
+    /// it needs no clamp: it draws nothing and the next move corrects it.
+    private func setHover(_ index: Int?) {
+        guard index != hoverIndex else { return }
+        let left = hoverIndex
+        hoverIndex = index
+        for i in [left, index].compactMap({ $0 }) {
+            setNeedsDisplay(BarLayout.itemFrame(i, slot: slot, barHeight: bounds.height))
+        }
+    }
+
+    private func itemIndex(at event: NSEvent) -> Int? {
+        let point = convert(event.locationInWindow, from: nil)
+        return BarLayout.itemIndex(atX: point.x, slot: slot, count: items.count)
+    }
+
+    /// finding 40's belt-and-braces partner: this is AppKit's own hook and it is the one
+    /// that actually fires on a light/dark switch. `BarController` also listens for
+    /// `AppleInterfaceThemeChangedNotification` because §3.3 specifies it; both do the same
+    /// idempotent full invalidation.
+    override func viewDidChangeEffectiveAppearance() {
+        setNeedsDisplay(bounds)
+    }
+
+    /// ponytail: acts on mouse-down, not up. One method, no drag state; a taskbar button has
+    /// nothing to cancel into.
+    override func mouseDown(with event: NSEvent) {
+        guard let index = itemIndex(at: event) else { return }
+        onClick?(items[index])
+    }
+
+    /// §9's presentation decision: build the menu, hand it back, and let AppKit present and
+    /// track it. Not `popUp(positioning:at:in:)` — no positioning arithmetic, no manual
+    /// tracking call, and this is the path AppKit optimises for right-click.
+    override func menu(for event: NSEvent) -> NSMenu? {
+        onMenu?(itemIndex(at: event).map { items[$0] })
+    }
+}
