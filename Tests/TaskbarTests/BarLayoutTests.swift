@@ -125,7 +125,7 @@ final class BarLayoutTests: XCTestCase {
     func testAPressUnderTheDragThresholdIsStillAClick() {
         var gesture = BarDragGesture()
         let pressed = item(1, "a", pid: 11)
-        let target = item(2, "b", pid: 22)
+        let target = BarDropTarget(pid: 22, after: true)
         gesture.down(at: CGPoint(x: 10, y: 15), item: pressed)
         XCTAssertEqual(
             gesture.dragged(to: CGPoint(x: 13, y: 15), target: target), .none,
@@ -142,8 +142,8 @@ final class BarLayoutTests: XCTestCase {
         var gesture = BarDragGesture()
         gesture.down(at: .zero, item: item(1, "a", pid: 11))
         XCTAssertEqual(
-            gesture.dragged(to: CGPoint(x: 40, y: 0), target: item(2, "b", pid: 22)),
-            .reorder(dragged: 11, onto: 22),
+            gesture.dragged(to: CGPoint(x: 40, y: 0), target: BarDropTarget(pid: 22, after: true)),
+            .reorder(dragged: 11, onto: 22, after: true),
             "identities, never indices — a mid-drag insert must not move the drop")
         XCTAssertEqual(gesture.up(at: CGPoint(x: 40, y: 0), inBar: true), .finished(cancelled: false))
     }
@@ -155,8 +155,8 @@ final class BarLayoutTests: XCTestCase {
         var gesture = BarDragGesture()
         gesture.down(at: .zero, item: item(1, "a", pid: 11))
         XCTAssertEqual(
-            gesture.dragged(to: CGPoint(x: 40, y: 0), target: item(2, "b", pid: 22)),
-            .reorder(dragged: 11, onto: 22))
+            gesture.dragged(to: CGPoint(x: 40, y: 0), target: BarDropTarget(pid: 22, after: false)),
+            .reorder(dragged: 11, onto: 22, after: false))
         XCTAssertEqual(gesture.dragged(to: CGPoint(x: 40, y: 900), target: nil), .none)
         XCTAssertEqual(gesture.up(at: CGPoint(x: 40, y: 900), inBar: false), .finished(cancelled: true))
     }
@@ -167,19 +167,41 @@ final class BarLayoutTests: XCTestCase {
     func testTheTwoSingleItemStatesAreNeitherDraggedNorADropTarget() {
         var gesture = BarDragGesture()
         gesture.down(at: .zero, item: grantAccessItem)
-        XCTAssertEqual(gesture.dragged(to: CGPoint(x: 40, y: 0), target: item(1, "a", pid: 11)), .none)
+        XCTAssertEqual(
+            gesture.dragged(to: CGPoint(x: 40, y: 0), target: BarDropTarget(pid: 11, after: true)),
+            .none)
         XCTAssertEqual(gesture.up(at: CGPoint(x: 40, y: 0), inBar: true), .click(grantAccessItem))
-
-        var onto = BarDragGesture()
-        onto.down(at: .zero, item: item(1, "a", pid: 11))
-        XCTAssertEqual(onto.dragged(to: CGPoint(x: 40, y: 0), target: identityUnavailableItem), .none)
+        // …and neither is a drop target, which is decided one layer earlier, by the hit-test.
+        XCTAssertNil(dropTarget(atX: 10, items: [identityUnavailableItem], slot: 100))
+        XCTAssertNil(dropTarget(atX: 10, items: [grantAccessItem], slot: 100))
     }
 
     /// A drag that never leaves the group it started on proposes nothing: §11b moves whole app
-    /// groups, so dropping Finder's second window onto its first is not a reorder.
+    /// groups, so dropping Finder's second window onto its first is not a reorder. It is also where
+    /// the drag comes to rest after a step lands — the cursor is then over the group it just moved.
     func testADragWithinOneAppGroupProposesNoReorder() {
         var gesture = BarDragGesture()
         gesture.down(at: .zero, item: item(1, "a", pid: 11))
-        XCTAssertEqual(gesture.dragged(to: CGPoint(x: 40, y: 0), target: item(2, "b", pid: 11)), .none)
+        XCTAssertEqual(
+            gesture.dragged(to: CGPoint(x: 40, y: 0), target: BarDropTarget(pid: 11, after: true)),
+            .none)
+    }
+
+    /// §11b drags **groups**, so the side a drop lands on flips at the middle of the whole group's
+    /// span — not at the middle of whichever of its windows the cursor happens to be over. Three
+    /// windows of app 22 at a 100 pt slot span x 4…304, so the flip is at 154, and a cursor two
+    /// windows in is still on the group's left half.
+    func testTheDropSideFlipsAtTheMiddleOfTheWholeGroupsSpan() {
+        let items = [item(1, "b1", pid: 22), item(2, "b2", pid: 22),
+                     item(3, "b3", pid: 22), item(4, "a1", pid: 11)]
+        XCTAssertEqual(dropTarget(atX: 100, items: items, slot: 100),
+                       BarDropTarget(pid: 22, after: false))
+        XCTAssertEqual(dropTarget(atX: 150, items: items, slot: 100),
+                       BarDropTarget(pid: 22, after: false), "still the group's left half at x=150")
+        XCTAssertEqual(dropTarget(atX: 250, items: items, slot: 100),
+                       BarDropTarget(pid: 22, after: true))
+        XCTAssertEqual(dropTarget(atX: 310, items: items, slot: 100),
+                       BarDropTarget(pid: 11, after: false), "the one-window group next door")
+        XCTAssertNil(dropTarget(atX: 1000, items: items, slot: 100), "past the last item")
     }
 }

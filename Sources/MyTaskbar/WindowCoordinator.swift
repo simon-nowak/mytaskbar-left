@@ -870,9 +870,22 @@ final class WindowCoordinator {
     /// to visibility. An app with no identifier is unpinnable and ranks after every pinned app; an
     /// app whose identifier merely failed to resolve gets it on the next pass, which is what keeps
     /// a pinned app's slot from depending on one lookup succeeding.
+    /// **The first version of this guard was the no-op finding 97's ordering note warns about, and it
+    /// was written *after* reading that note.** It required `model.apps[pid]` to already exist — but
+    /// this pass's discoveries have not been applied yet when this runs (they are collected into an
+    /// array and applied together in `emit`), so on the pass that creates an app's group the guard was
+    /// false and the identifier never landed. Nothing recovered it either: the *next* pass sees a
+    /// group whose `bundleID` is nil and would emit, so it healed one reconcile late — which is
+    /// invisible in a test that drains the clock and fatal for the first paint. Compare against
+    /// `model.apps[pid]?.bundleID` — nil for a group that does not exist yet — and the event travels
+    /// in the same batch as the discovery it belongs to.
+    ///
+    /// `!app.windows.isEmpty` is what replaces the group check: an app with no adopted window has no
+    /// group and is getting none on this pass, so emitting for it would be one wasted event per
+    /// window-less app per pass — about fifty of them on this machine.
     private func bundleResync(pid: pid_t) -> [WindowEvent] {
-        guard let bundleID = tracked[pid]?.bundleID, let group = model.apps[pid],
-              group.bundleID != bundleID
+        guard let app = tracked[pid], let bundleID = app.bundleID, !app.windows.isEmpty,
+              model.apps[pid]?.bundleID != bundleID
         else { return [] }
         return [.appBundleIdentified(pid: pid, bundleID: bundleID)]
     }

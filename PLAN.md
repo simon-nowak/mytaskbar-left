@@ -96,11 +96,20 @@ doors. State them in code as `// invariant Ix:` comments.
   only half the property; **any code that iterates apps while discovering them is defining bar order**, so
   its iteration source is an I5 concern, never an implementation detail.
 - **I7 — We mutate another application's window without user action ONLY to shorten a full-height window
-  overlapping a bar, never to move it, and never unboundedly: writes per external event must be finite and
-  convergent.** Added before the code existed (finding 99).
+  overlapping a bar, never to move it, and never unboundedly. The bound, stated as a predicate a test can
+  fail:**
 
-  **"Never more than once per external event" was my original wording and it is wrong** — amended because
-  implementation proved it unachievable, not to license sloppiness. An app that **clamps** our write (iTerm2
+  > **the set of (element, observed geometry) pairs we have written against is finite, and we never write
+  > twice for the same pair.**
+
+  Added before the code existed (finding 99). *"Convergent" as prose is unfalsifiable — it is satisfied by
+  anything that eventually stops, including a loop that stops after four hundred writes. The predicate makes
+  the iTerm2 case explicit: a clamped geometry is a **new** pair, so the second write is permitted; a third
+  would repeat a pair, so it is not.*
+
+  **"Never more than once per external event" was the original wording and it is wrong** — amended because
+  implementation proved it unachievable, not to license sloppiness. It encoded a *mechanism* where a
+  *property* was what mattered. An app that **clamps** our write (iTerm2
   rounds window height to whole character cells — the app in the original complaint) does not land where we
   asked, so it legitimately needs a second write against the geometry it actually chose. Bounded at **two**
   writes for such an app, **one** for a well-behaved or a refusing one, and then never again until something
@@ -1223,6 +1232,50 @@ per launch per app** — re-hiding later in the session works, because by then t
 size filter now contributes a **dimmed button where it previously contributed none.** Consistent with the intent that
 a hidden app be reachable from the bar, but it lengthens the cold-start bar, and it is the first thing to check if
 the bar comes back longer than expected.
+
+## 11f. Two rules extracted from repeated mistakes, and the first-run order
+
+### The geometry rule — compare against the BAR's frame, never the display's
+
+Three separate rules have been written against the **display's** frame and been silently wrong with a bottom-edge
+Dock: finding 17's `visibleFrame` inset, finding 69's snap rationale, and finding 98's auto-resize trigger. All three
+looked obviously correct, and all three are no-ops on a machine whose Dock reserves space at the bottom. This
+machine's Dock is on the **left**, so the failing case never surfaces while anyone is thinking about it.
+
+**The fix is not more care. It is: compare against the bar's own frame.** The bar's position already encodes every
+inset — Dock, menu bar, anything future — so a rule written against it *cannot* be wrong about the Dock. Any new
+geometry rule that mentions a display's bounds should be read as suspect.
+
+### The symbol rule — check a symbol's readers, not its local use
+
+Twice now a definition was changed by reasoning about how it is used *here* rather than who else reads it: finding 58
+(the `live`-set sweep that could not see quarantined pids) and finding 95 (redefining `live` would have broken
+`quarantined.formIntersection(live)`, holding a terminated app forever). The useful distinction that came out of it:
+**`isTerminated` is a liveness fact; `isProhibited` is a policy one** — a liveness filter belongs in a set called
+`live`, a policy filter belongs at the decision that cares about policy.
+
+### I1 has no duration qualifier
+
+Finding 82's guard no longer does I5 work (the ledger restores the sequence). What remains is preventing a **264 ms
+disappearance** — and that is an I1 event, not a cosmetic one resembling I1. The stronger wording matters because
+*"it's only a flicker fix now"* is exactly how a guard gets deleted.
+
+### Finding 100 [MED] — measure the cold-start write burst before declaring it fine
+
+**Auto-resize turned "one read stall at discovery" into N synchronous cross-process *writes* on the drawing thread**,
+and A1's rationale for deleting the off-main AX queue predates it: that deletion was justified by I3 reducing exposure
+to a single stall at discovery. Each write is blocking, bounded by the 0.5 s messaging timeout.
+
+**This is a measurement, not a code change.** On the first real run, record how long the cold-start burst takes. Tens
+of milliseconds ⇒ note it and move on. If one unresponsive app makes launch visibly hang, the fix is to **spread the
+burst across one-shot passes**, not to reinstate off-main AX. One number decides it.
+
+### Finding 101 — first-run order: the fullscreen gate before anything else
+
+When the screen is next unlocked, **check the fullscreen gate first.** Its failure is *destructive* rather than
+merely wrong, it is newly written, and the natural setup — a screen locked for hours, then unlocked into whatever was
+already open — is precisely the state most likely to have a fullscreen window sitting there. **If a video gets
+shortened, stop and fix before looking at anything else on the list.**
 
 ## 12. Record
 

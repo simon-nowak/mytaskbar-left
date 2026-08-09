@@ -428,36 +428,34 @@ struct WindowModel: Equatable {
         )
     }
 
-    /// M4 (§11b): the list to store after the user drops app `pid` onto app `target`.
+    /// M4 (§11b): the list to store after the user drops app `pid` on app `target`, `after` naming
+    /// which side of it (see `BarDropTarget.after`).
     ///
-    /// **Pure, and it takes two app identities rather than two indices — that is the rule, not a
-    /// style choice.** A window can open or close while the user's finger is down, which changes
-    /// every index on the bar; nothing here reads one, so a concurrent insert cannot make the drop
-    /// land somewhere else. The only ordering fact it uses is *which of the two apps currently
-    /// comes first*, and a third app appearing or vanishing between them cannot change that.
+    /// **Pure, and it takes app identities rather than indices — that is §11b's rule, not a style
+    /// choice.** A window can open or close while the user's finger is down, which changes every
+    /// index on the bar; nothing here reads one, so a concurrent insert cannot make the drop land
+    /// somewhere else. **And the side comes from the caller rather than from the current order**,
+    /// which is what makes applying the same drop twice a no-op: derived here as "after it if the
+    /// dragged app currently sits before it", every landed step would flip the answer and a
+    /// stationary hand would oscillate the bar.
     ///
-    /// Returns nil — meaning "no move" — when either app has no bundle identifier (nothing could be
-    /// persisted, so a visible reorder would silently evaporate on relaunch), when both are the same
-    /// app, or when they already share a slot.
+    /// Returns nil — "no move" — when either app has no bundle identifier (nothing could be
+    /// persisted, so a visible reorder would silently evaporate on the next launch), when the target
+    /// is not an app this model knows, or when both name the same app.
     ///
     /// The list it returns is `appOrder` extended with every *unpinned* app in first-seen order, so
-    /// the drop's effect is expressed against the order the user is actually looking at. Ids already
-    /// stored for apps that are not running are carried through **at their stored positions**, which
-    /// is what lets a pinned app that has quit still find its slot when it comes back.
-    func appOrder(moving pid: pid_t, onto target: pid_t) -> [String]? {
+    /// the drop is expressed against the order the user is actually looking at. Ids already stored for
+    /// apps that are not running are carried through **at their stored positions**, which is what lets
+    /// a pinned app that has quit find its slot again when it comes back.
+    func appOrder(moving pid: pid_t, onto target: pid_t, after: Bool) -> [String]? {
         guard let dragged = apps[pid]?.bundleID, let landing = apps[target]?.bundleID,
               dragged != landing
         else { return nil }
         var ids = appOrder + unpinnedBundleIDs()
-        guard let from = ids.firstIndex(of: dragged), let to = ids.firstIndex(of: landing)
-        else { return nil }
-        // Dragging rightwards lands *after* the app dropped on, leftwards lands *before* it — the
-        // convention every reorder list uses, and the only one where dragging an app past its
-        // neighbour and back returns it to where it started.
-        let landsAfter = from < to
+        guard let from = ids.firstIndex(of: dragged) else { return nil }
         ids.remove(at: from)
         guard let now = ids.firstIndex(of: landing) else { return nil }
-        ids.insert(dragged, at: landsAfter ? now + 1 : now)
+        ids.insert(dragged, at: after ? now + 1 : now)
         return ids
     }
 

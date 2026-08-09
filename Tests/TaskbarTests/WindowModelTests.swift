@@ -489,8 +489,8 @@ final class WindowModelTests: XCTestCase {
     /// insert that shifts every index on the bar.
     func testAMidDragInsertDoesNotChangeTheDropTarget() {
         var m = threeBundledApps()
-        // The user presses Cyd and drags it onto Ada.
-        let before = m.appOrder(moving: 3, onto: 1)
+        // The user presses Cyd and drags it onto Ada's left half.
+        let before = m.appOrder(moving: 3, onto: 1, after: false)
         XCTAssertEqual(before, [Self.cyd, Self.ada, Self.bea])
 
         // Mid-drag: a fourth app launches and opens a window.
@@ -498,7 +498,7 @@ final class WindowModelTests: XCTestCase {
         m.apply(identified(4, "com.test.dot"))
         m.apply(.onScreenSnapshot([tag(101, 1), tag(201, 1), tag(301, 1), tag(401, 1)]))
 
-        let after = m.appOrder(moving: 3, onto: 1)
+        let after = m.appOrder(moving: 3, onto: 1, after: false)
         XCTAssertEqual(after, [Self.cyd, Self.ada, Self.bea, "com.test.dot"])
         XCTAssertEqual(
             after?.prefix(3).map { $0 }, before,
@@ -508,15 +508,19 @@ final class WindowModelTests: XCTestCase {
         XCTAssertEqual(appNames(m), ["Cyd", "Ada", "Bea", "Dot"])
     }
 
-    /// Dragging rightwards lands *after* the app dropped on and leftwards lands *before* it, which is
-    /// the only convention where dragging an app past its neighbour and back is a round trip.
-    func testDragDirectionDecidesWhichSideOfTheTargetTheAppLandsOn() {
+    /// `after` decides the side, and applying the same drop twice must be a **no-op**. This is the
+    /// property that stops a live-preview drag oscillating: with the side derived from the current
+    /// order instead, every landed step flips the answer and a stationary hand flickers the bar
+    /// between two orders. Asserted as idempotence, because that is what the drag actually relies on.
+    func testTheDropSideComesFromTheCallerAndApplyingItTwiceIsANoOp() {
         var m = threeBundledApps()
-        XCTAssertEqual(m.appOrder(moving: 1, onto: 3), [Self.bea, Self.cyd, Self.ada],
-                       "Ada dragged right onto Cyd lands after it")
+        XCTAssertEqual(m.appOrder(moving: 1, onto: 3, after: true), [Self.bea, Self.cyd, Self.ada],
+                       "Ada dropped on Cyd's right half lands after it")
         m.apply(.appOrderChanged([Self.bea, Self.cyd, Self.ada]))
-        XCTAssertEqual(m.appOrder(moving: 1, onto: 3), [Self.bea, Self.ada, Self.cyd],
-                       "and dragging it back left onto Cyd lands before it")
+        XCTAssertEqual(m.appOrder(moving: 1, onto: 3, after: true), [Self.bea, Self.cyd, Self.ada],
+                       "and the same drop again changes nothing")
+        XCTAssertEqual(m.appOrder(moving: 1, onto: 3, after: false), [Self.bea, Self.ada, Self.cyd],
+                       "the left half puts it before")
     }
 
     /// A drop with nothing to persist is refused outright rather than applied to the bar and lost on
@@ -527,10 +531,10 @@ final class WindowModelTests: XCTestCase {
             discovered(1, "Ada", 101), identified(1, Self.ada),
             .onScreenSnapshot([tag(901, 1), tag(101, 1)]),
         ])
-        XCTAssertNil(m.appOrder(moving: 1, onto: 1), "an app dropped on itself")
-        XCTAssertNil(m.appOrder(moving: 9, onto: 1), "the dragged app has no identifier")
-        XCTAssertNil(m.appOrder(moving: 1, onto: 9), "the target app has no identifier")
-        XCTAssertNil(m.appOrder(moving: 1, onto: 77), "the target app is not in the model")
+        XCTAssertNil(m.appOrder(moving: 1, onto: 1, after: true), "an app dropped on itself")
+        XCTAssertNil(m.appOrder(moving: 9, onto: 1, after: true), "the dragged app has no identifier")
+        XCTAssertNil(m.appOrder(moving: 1, onto: 9, after: true), "the target app has no identifier")
+        XCTAssertNil(m.appOrder(moving: 1, onto: 77, after: true), "the target is not in the model")
     }
 
     /// §11b acceptance 1 and 4, without a relaunch: the stored list holds no pid, so feeding it back
@@ -538,7 +542,7 @@ final class WindowModelTests: XCTestCase {
     /// the same bar. This is also the whole reason the order is keyed by bundle identifier.
     func testTheStoredOrderSurvivesASimulatedRelaunchWithNewPids() {
         var first = threeBundledApps()
-        let stored = first.appOrder(moving: 3, onto: 1)
+        let stored = first.appOrder(moving: 3, onto: 1, after: false)
         first.apply(.appOrderChanged(stored ?? []))
         XCTAssertEqual(appNames(first), ["Cyd", "Ada", "Bea"])
 
@@ -566,7 +570,7 @@ final class WindowModelTests: XCTestCase {
         ] { m.apply(event) }
         XCTAssertEqual(appNames(m), ["Bea", "Cyd"], "Ada is pinned but not running")
         XCTAssertEqual(
-            m.appOrder(moving: 3, onto: 2), [Self.ada, Self.cyd, Self.bea],
+            m.appOrder(moving: 3, onto: 2, after: false), [Self.ada, Self.cyd, Self.bea],
             "Ada keeps its slot although it owns nothing on the bar")
     }
 
@@ -594,7 +598,7 @@ final class WindowModelTests: XCTestCase {
             .onScreenSnapshot([tag(101, 1), tag(901, 1), tag(201, 1)]),
         ])
         XCTAssertEqual(appNames(m), ["Ada", "Rue", "Bea"])
-        m.apply(.appOrderChanged(m.appOrder(moving: 2, onto: 1) ?? []))
+        m.apply(.appOrderChanged(m.appOrder(moving: 2, onto: 1, after: false) ?? []))
         XCTAssertEqual(appNames(m), ["Bea", "Ada", "Rue"])
     }
 }

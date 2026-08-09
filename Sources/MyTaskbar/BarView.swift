@@ -131,9 +131,47 @@ enum BarGestureOutcome: Equatable {
     case click(BarItem)
     /// **App identities, never indices** (§11b's live-model rule). One drag emits a run of these —
     /// each one is "the group under the cursor right now" — and applying the same one twice is a
-    /// no-op, so the run is idempotent per position.
-    case reorder(dragged: pid_t, onto: pid_t)
+    /// no-op, so the run is idempotent per cursor position.
+    case reorder(dragged: pid_t, onto: pid_t, after: Bool)
     case finished(cancelled: Bool)
+}
+
+/// M4 (§11b): where a drop would land — an app group, and which side of it.
+struct BarDropTarget: Equatable {
+    let pid: pid_t
+    /// True when the cursor is past the middle of that group's span.
+    ///
+    /// **This is the whole of the drag's hysteresis, and it is a correctness fix rather than a
+    /// polish one.** The obvious rule — "land after the target if the dragged app currently sits
+    /// before it" — oscillates: the moment the swap lands, the relation flips while the cursor has
+    /// not moved, so the next 1 pt of hand jitter swaps it straight back. Over a three-window group
+    /// that is a bar flickering between two orders under a stationary hand. Deriving the side from
+    /// the *cursor* instead of from the current order makes each step a pure function of where the
+    /// hand is, so repeating it is a no-op and the flip points going left and right differ by half a
+    /// group — which is exactly what hysteresis means.
+    let after: Bool
+}
+
+/// M4 (§11b): the app group under `x`, and which side of it a drop would land on.
+///
+/// A free function, and pure, for the reason `changedBarItems` is one: it is the drag's only piece
+/// of arithmetic, and driving the `NSView` it is called from needs a synthesised `NSEvent` in a real
+/// window. **It walks outward to the group's edges rather than measuring one slot**, because §11b
+/// reorders whole groups: with three Finder windows adjacent, the flip point has to be the middle of
+/// all three, not the middle of whichever one the cursor happens to be over.
+///
+/// Nil for empty bar space and for §5's grant item / §4's disabled item — neither is an app, so
+/// neither can be dropped on.
+func dropTarget(atX x: CGFloat, items: [BarItem], slot: CGFloat) -> BarDropTarget? {
+    guard let index = BarLayout.itemIndex(atX: x, slot: slot, count: items.count),
+          case .window(_) = items[index].kind
+    else { return nil }
+    let pid = items[index].pid
+    var first = index, last = index
+    while first > 0, items[first - 1].pid == pid { first -= 1 }
+    while last + 1 < items.count, items[last + 1].pid == pid { last += 1 }
+    let middle = BarLayout.padding + CGFloat(first + last + 1) / 2 * slot
+    return BarDropTarget(pid: pid, after: x > middle)
 }
 
 /// M4 (§11b): the press-versus-drag decision, as a value with no AppKit in it.
@@ -159,19 +197,23 @@ struct BarDragGesture {
         dragging = false
     }
 
-    /// `target` is the item under the cursor now, or nil for empty bar space **and for a cursor that
-    /// has left the bar** — §11b puts cross-display drags out of scope, so a drag that wanders off
-    /// the source panel simply has nothing to land on until it comes back.
-    mutating func dragged(to point: CGPoint, target: BarItem?) -> BarGestureOutcome {
+    /// `target` is what `dropTarget(atX:items:slot:)` answers for the cursor now, or nil for empty bar
+    /// space, for a non-app item, **and for a cursor that has left the bar** — §11b puts cross-display
+    /// drags out of scope, so a drag that wanders off the source panel has nothing to land on until it
+    /// comes back.
+    ///
+    /// A target naming the dragged app itself proposes nothing, which is both halves of one rule:
+    /// §11b moves whole groups, so dragging Finder's second window onto its first is not a reorder —
+    /// and once a step has landed, the cursor is sitting on the group it just moved, which is where
+    /// the hysteresis on `BarDropTarget.after` keeps it still.
+    mutating func dragged(to point: CGPoint, target: BarDropTarget?) -> BarGestureOutcome {
         guard let origin, let pressed, case .window(_) = pressed.kind else { return .none }
         if !dragging {
             guard hypot(point.x - origin.x, point.y - origin.y) > Self.threshold else { return .none }
             dragging = true
         }
-        // The two single-item states (§5's grant item, §4's disabled one) are not apps and cannot be
-        // a drop target; `pid` is 0 on both, which would name no app anyway.
-        guard let target, case .window(_) = target.kind, target.pid != pressed.pid else { return .none }
-        return .reorder(dragged: pressed.pid, onto: target.pid)
+        guard let target, target.pid != pressed.pid else { return .none }
+        return .reorder(dragged: pressed.pid, onto: target.pid, after: target.after)
     }
 
     /// A press that never became a drag is a click, and that is the whole of §11b's first hazard.
@@ -460,7 +502,9 @@ final class BarView: NSView {
         let point = convert(event.locationInWindow, from: nil)
         // Off the bar means no target at all — §11b's cross-display rule, applied at the one place
         // that could otherwise reorder from a cursor sitting over another display.
-        let target = bounds.contains(point) ? item(atX: point.x) : nil
+        let target = bounds.contains(point)
+            ? dropTarget(atX: point.x, items: items, slot: slot)
+            : nil
         deliver(gesture.dragged(to: point, target: target))
     }
 

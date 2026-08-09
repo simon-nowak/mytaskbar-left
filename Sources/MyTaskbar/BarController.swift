@@ -175,7 +175,7 @@ final class BarController: NSObject {
         case .click(let item):
             handleClick(item)
 
-        case let .reorder(dragged, target):
+        case let .reorder(dragged, target, after):
             // The snapshot has to be taken before the first change and only then — a press that
             // never moves must leave nothing behind to restore.
             if orderBeforeDrag == nil {
@@ -187,7 +187,8 @@ final class BarController: NSObject {
                 // `.nonactivatingPanel`; this is what would show it.
                 log.notice("reorder starting; frontmost=\(self.frontmostName(), privacy: .public)")
             }
-            guard let order = coordinator.model.appOrder(moving: dragged, onto: target) else { return }
+            guard let order = coordinator.model.appOrder(moving: dragged, onto: target, after: after)
+            else { return }
             // **§6.10's one sanctioned exception, and the reason it is one.** This lands in the
             // model, so it reaches `refresh()` → `BarView.update`, where a reordered bar changes most
             // of its items and the per-item invalidations union into what is effectively a full-bar
@@ -203,23 +204,40 @@ final class BarController: NSObject {
             // from the current model against two app identities, so a window opening mid-drag cannot
             // shift where the release lands.
             coordinator.setAppOrder(order)
+            // **Written here rather than on release, so what is stored is always what the user can
+            // see.** Persisting only on `.finished` makes the whole drag depend on one `mouseUp`
+            // arriving: lose it — a panel ordered out mid-drag when a display is unplugged is the
+            // plausible way — and the bar keeps the new order for the session while the file still
+            // holds the old one, so the reorder silently un-does itself at the next launch. A write
+            // per step is bounded by the user's hand, exactly like the repaint above, and
+            // `UserDefaults` coalesces its own flush.
+            persistAppOrder()
 
         case .finished(let cancelled):
             let snapshot = orderBeforeDrag
             orderBeforeDrag = nil
-            // A drag that never found a target changed nothing, so there is nothing to restore and
-            // nothing worth writing to disk.
+            // A drag that never found a target changed nothing: nothing to restore, and nothing was
+            // written.
             guard let snapshot else { return }
             if cancelled {
                 coordinator.setAppOrder(snapshot)
+                persistAppOrder()
                 log.notice("reorder cancelled: dropped outside the source panel (§11b)")
                 return
             }
-            UserDefaults.standard.set(coordinator.model.appOrder, forKey: Self.appOrderKey)
+            // The "after" half of the I4 pair logged at the first step. Nothing on this path
+            // activates anything, so these two lines must report the same application.
             log.notice(
                 "reorder committed; frontmost=\(self.frontmostName(), privacy: .public) (I4)"
             )
         }
+    }
+
+    /// §11b's persistence, and the whole of it: **an ordered list of bundle identifiers, never pids.**
+    /// Read from the model rather than from the list just computed, so what lands on disk is the
+    /// sanitised value the reducer accepted and not the raw one.
+    private func persistAppOrder() {
+        UserDefaults.standard.set(coordinator.model.appOrder, forKey: Self.appOrderKey)
     }
 
     private func handleClick(_ item: BarItem) {
