@@ -1430,6 +1430,28 @@ wrote exactly that. Its own tests caught it. So keep comments that defend workin
 known, **spend the effort on the probe instead of the paragraph** — `mutate103` probe 13 is worth more than §11e and
 cost about the same.
 
+## 11j. Finding 105 — `displaySeqs` is keyed by a display ID that macOS RECYCLES. Documented, not fixed.
+
+Observed live, not theorised: within one session the active set went from `{5: 3200×1800, 29: 1920×1080, 30: 1920×1080}`
+to `{1: 1800×1169, 3: 3200×1800, 5: 1920×1080}` when the laptop lid opened. **ID 5 survived, attached to a different
+physical monitor.** §11g's `displaySeqs` is `[DisplayNumber: [pid_t: UInt64]]` keyed on `CGDirectDisplayID`, retained
+when an app leaves a display and cleared only on termination — so entries minted against old-display-5 now answer for
+new-display-5, and an app returning there inherits an arrival slot earned on a monitor that is no longer that monitor.
+
+Consequence is bounded and does **not** touch I1: nothing is removed from any bar, every seq is still a distinct draw
+so no two apps tie, and the resulting order is deterministic and stable. It is simply not *arrival* order on the
+recycled display.
+
+**Not fixed, and the reason is the point.** The obvious fix — prune `displaySeqs` keys absent from the new active set on
+reconfiguration — reintroduces the exact symptom this feature exists to remove. Unplug a monitor and plug it back in,
+or close and reopen the lid, and every app on that display loses its slot and redraws: *"it changes order,"* which is
+the user's original complaint verbatim. Trading a stale-but-stable order for a guaranteed reshuffle on every replug is
+a worse deal than the defect.
+
+A real fix needs a display identity stable across reconfiguration (`CGDisplayUnitNumber`, or serial+vendor) rather than
+the ID, which is a wider change than the defect earns today. Recorded here so the next reader knows the key is unstable
+**and** knows why the one-line prune is wrong — that is the trap, not the stale entry.
+
 ## 12. Record
 
 Findings 1–49 with dispositions: artifact `1ef1bc2de6c04872`. Measurements: `measurements/*-compare.txt`
