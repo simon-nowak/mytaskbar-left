@@ -1,0 +1,145 @@
+# MyTaskbar
+
+A Windows-style taskbar for macOS. One button per **window**, on **every** display.
+
+![The bar on a desktop](docs/desktop.jpg)
+
+Swift 6 + AppKit, SwiftPM, zero third-party dependencies, no `.xcodeproj`. Built with a hard rule
+against polling: no repeating timers anywhere, so an idle bar costs nothing.
+
+---
+
+## What it does
+
+**One button per window, grouped by app.** Not one per application — if you have three Finder
+windows you get three buttons, sitting together.
+
+![Close-up of the bar](docs/bar.png)
+
+**Visual states, Windows-XP style.** The focused window is drawn in the accent colour with a bold
+label. Minimized and ⌘H-hidden windows are dimmed. Hovering lights a button up.
+
+![A minimized window is dimmed](docs/bar-minimized.png)
+
+**A right-click menu that tells you what you're about to act on.** Window actions name the
+*window*; application actions name the *application*.
+
+![The context menu](docs/menu.png)
+
+**Drag to reorder.** An app's buttons move as a group, and the position is pinned by bundle
+identifier — so it survives the window closing, the app quitting, and a reboot.
+
+![Dragging a button to a new position](docs/reorder.gif)
+
+**A bar on every display.** A window's button lives on the display the window is on, and follows it
+across. Arriving on a new display puts the button at the *end* of that bar, so moving a window never
+reshuffles the bar you were looking at; going back restores the slot it had.
+
+**It gets out of the way.** The bar hides itself over fullscreen Spaces. Windows tall enough to sit
+underneath it are shortened by exactly the bar's height, once, so nothing is stuck behind it.
+
+---
+
+## Requirements
+
+- macOS 14 (Sonoma) or later
+- A Swift 6 toolchain (Xcode 16+)
+
+## Build and run
+
+```sh
+make app SIGN_IDENTITY="Apple Development: Your Name (TEAMID)"
+make run
+```
+
+Then grant **Accessibility** in System Settings → Privacy & Security → Accessibility. Until you do,
+the bar shows a single button that opens the right settings pane. Nothing else is requested — no
+Screen Recording, no Full Disk Access.
+
+> **Signing matters more than you'd expect.** `SIGN_IDENTITY` defaults to a certificate hash on the
+> author's machine, so **you must override it**. Use `codesign -v -d --list` or Keychain Access to
+> find yours. Ad-hoc signing (`SIGN_IDENTITY=-`) builds and runs, but macOS keys the Accessibility
+> grant to the binary's designated requirement, which for ad-hoc builds is a per-build cdhash — so
+> every rebuild silently revokes the grant and you re-approve it forever. A certificate-backed
+> identity gives a requirement based on the cert chain, which survives rebuilds.
+
+`make clean` removes the build directory and the bundle.
+
+## Tests
+
+```sh
+swift test
+```
+
+126 tests, no simulator or app bundle needed. The Accessibility layer sits behind a `WindowSource`
+protocol with a scriptable fake, so window creation, destruction, minimize, display moves, app
+termination and permission revocation are all driven deterministically in-process.
+
+The suite was also checked by mutation testing during development — 107 deliberate one-line defects
+injected across the reducer, coordinator, layout and menu code, each confirmed to be caught by at
+least one test.
+
+---
+
+## How it stays idle
+
+The design constraint was that a bar doing nothing should cost nothing, and the way to get that is
+to have no source of work of its own:
+
+- **No repeating timers.** No `Timer`, no `DispatchSourceTimer`, no `CADisplayLink`, no run loop
+  observer. Every wake-up traces back to an external event: an Accessibility notification, a
+  workspace notification, or KVO on `runningApplications`. Delays exist, but they are one-shot and
+  token-invalidated.
+- **One debounce, one path.** Every trigger that could need a window-list pass goes through a single
+  250 ms coalescing point, so twelve windows closing at once costs one pass, not twelve.
+- **Repaint only what changed.** The view diffs the previous button list against the new one and
+  invalidates only the differing rectangles. Button width doesn't depend on the title, which is what
+  makes that guarantee hold rather than merely usually hold.
+- **Titles are read once.** At discovery, and then only when the system says the title changed.
+
+Measured 0.00% CPU at idle with 26 windows open across three displays.
+
+## Layout
+
+| Path | What lives there |
+| --- | --- |
+| `Sources/MyTaskbar/WindowModel.swift` | Pure reducer — events in, bar contents out. Imports only Foundation; no AppKit, no Accessibility types. |
+| `Sources/MyTaskbar/WindowCoordinator.swift` | Accessibility observers, app tracking, reconciliation, and everything that can fail. |
+| `Sources/MyTaskbar/WindowSource.swift` | The protocol seam between the two, plus the real implementation. |
+| `Sources/MyTaskbar/BarView.swift`, `BarPanel.swift`, `BarController.swift`, `BarMenu.swift` | Drawing, the non-activating panel, per-display placement, and the context menu. |
+| `Sources/MyTaskbar/AXBridge.swift`, `WindowList.swift` | Accessibility and CoreGraphics window-list plumbing. |
+| `PLAN.md` | Design document and findings log — every defect found during development, with its disposition. |
+
+`PLAN.md` is worth a look if you're interested in *why* the code is shaped this way. It names seven
+invariants the implementation has to hold and records the cases where an apparently reasonable change
+broke one.
+
+## Known limitations
+
+- **macOS has no public API to reserve screen space.** Only the Dock can inset other apps'
+  `visibleFrame`. So a full-height window that would sit under the bar gets shortened instead. This
+  was verified three ways before settling on it, including against four shipping macOS bars — all of
+  which either float over windows or hide themselves.
+- **Display identifiers are recycled by macOS.** After a display reconfiguration (unplugging a
+  monitor, opening a laptop lid), a `CGDirectDisplayID` can be reassigned to a different physical
+  screen, and per-display ordering can be inherited across that change. Documented in `PLAN.md`
+  §11j, deliberately not "fixed" — the obvious fix makes every replug reshuffle the bar, which is
+  worse.
+- **The first drag pins everything.** Reordering writes a single global order, so the first drag pins
+  every app running at that moment. Apps launched later append to the end as expected.
+
+## Credits
+
+Inspired by [lawand.io/taskbar](https://lawand.io/taskbar/), which is a macOS app doing the same
+job. This is an independent implementation — the original has no public source, so nothing is shared
+beyond the idea.
+
+A note on motivation, since it would be easy to imply otherwise: this project started from a
+suspicion that the original was expensive in `WindowServer`. **Measurement did not support that** —
+the original sat around 0.9% of one core, and its effect on `WindowServer` was within noise. The
+no-polling design here is a constraint the project kept because it is a good property, not a fix for
+someone else's problem.
+
+## License
+
+None yet — add one before making this public.
