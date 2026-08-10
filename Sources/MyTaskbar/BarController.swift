@@ -44,7 +44,7 @@ final class BarController: NSObject {
     /// back to. Snapshotted on the first reorder step rather than on a press, so a plain click
     /// stores nothing and cancels nothing.
     private var orderBeforeDrag: [String]?
-    private let log = Logger(subsystem: "local.mytaskbar", category: "bar")
+    private let log = Logger(subsystem: "io.gitlab.dave3991.mytaskbar", category: "bar")
 
     /// M4 (§11b): the app's **first and only** persisted state. An ordered list of bundle
     /// identifiers, never pids — pids change every launch.
@@ -189,7 +189,7 @@ final class BarController: NSObject {
                 // gesture that conventionally activates its owner. The `.finished` branch logs the
                 // "after". A drag that changes `frontmost` is a defect even though the panel is
                 // `.nonactivatingPanel`; this is what would show it.
-                log.notice("reorder starting; frontmost=\(self.frontmostName(), privacy: .public)")
+                log.notice("reorder starting; frontmost=\(self.frontmostName(), privacy: .private)")
             }
             guard let order = coordinator.model.appOrder(
                 moving: dragged, onto: target, after: after, on: display)
@@ -233,7 +233,7 @@ final class BarController: NSObject {
             // The "after" half of the I4 pair logged at the first step. Nothing on this path
             // activates anything, so these two lines must report the same application.
             log.notice(
-                "reorder committed; frontmost=\(self.frontmostName(), privacy: .public) (I4)"
+                "reorder committed; frontmost=\(self.frontmostName(), privacy: .private) (I4)"
             )
         }
     }
@@ -351,7 +351,7 @@ final class BarController: NSObject {
         // reading in `menuDidClose`. A context menu is the one UI element that conventionally
         // *does* activate its owner, and the reason to expect otherwise here — `NSStatusItem`
         // menus in `LSUIElement` apps don't activate theirs — is an analogy, not a citation.
-        log.notice("menu opening; frontmost=\(self.frontmostName(), privacy: .public)")
+        log.notice("menu opening; frontmost=\(self.frontmostName(), privacy: .private)")
 
         // **One source of menu contents.** This branch used to hardcode `[.quitTaskbar]` while
         // `contextMenuActions(kind: nil, …)` answered `[.restartTaskbar, .quitTaskbar]`, so finding
@@ -546,6 +546,12 @@ final class BarController: NSObject {
     /// ponytail: `.apiDisabled` is logged, not routed to teardown. The coordinator reaches the
     /// same conclusion on its next AX read, which any app activation triggers; add a path here
     /// only if a revoked grant is ever observed to leave stale bars for more than a click.
+    ///
+    /// **`label` is `.public` because every caller passes a literal action name** — "close",
+    /// "minimize", "click raise" — never a window or document title. It is the action that
+    /// failed, not what it acted on, so it is not user data. **A caller that passes a title
+    /// here turns a persisted `.notice` into a leak of the user's document names**: pass
+    /// `.private` on that line, or keep the literals.
     private func report(_ result: Result<Void, AXFailure>, _ label: String) {
         guard case .failure(let failure) = result, failure != .gone else { return }
         log.notice(
@@ -562,7 +568,7 @@ final class BarController: NSObject {
 /// dismissal is only observable through the delegate.
 extension BarController: NSMenuDelegate {
     func menuDidClose(_ menu: NSMenu) {
-        log.notice("menu closed; frontmost=\(self.frontmostName(), privacy: .public)")
+        log.notice("menu closed; frontmost=\(self.frontmostName(), privacy: .private)")
     }
 }
 

@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key>
-    <string>local.mytaskbar</string>
+    <string>io.gitlab.dave3991.mytaskbar</string>
     <key>CFBundleName</key>
     <string>MyTaskbar</string>
     <key>CFBundleExecutable</key>

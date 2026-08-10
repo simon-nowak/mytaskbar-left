@@ -8,6 +8,18 @@ A Windows-style taskbar for macOS. **Swift 6 + AppKit, SwiftPM, no dependencies.
 > arrived as specification and ate the savings. The argument-to-spec ratio inverted, which is what finding
 > 47 actually asked for. What remains is what chunks 2 and 3 must get right.
 
+> **Note for readers of the public repository.** This is a working document, not documentation — it was
+> written during development and kept in the shape it was used in. Two consequences worth knowing before
+> you follow a cross-reference:
+>
+> - **Findings 1–49 are not in this file.** They were dispositioned in a review artifact that lives in a
+>   private coordination system, and that index is not published. Findings from 50 onward are recorded
+>   here in full. Source comments cite finding numbers freely, so a comment reading "finding 39" may
+>   point at something you cannot look up — the comment itself always states the rule it is protecting,
+>   which is the part that matters. `CONTRIBUTING.md` is the self-contained entry point; read that first.
+> - **The invariants I1–I7 are the durable output.** If this document and the code disagree, the code and
+>   its tests win, and the document is stale. Where a section has been superseded it says so in place.
+
 ## 0. What this is, and what it is not
 
 Re-implementation of [lawand.io/taskbar](https://lawand.io/taskbar/) (v1.6.1, installed on this machine).
@@ -40,8 +52,15 @@ macOS 26.5.2 (25F84) · Apple M1 Max · Swift 6.3.3 / Xcode 26.6 · **3 displays
 (14.0 was formerly pinned by `SCScreenshotManager`; with thumbnails deleted nothing requires it —
 retained as a round modern floor with zero legacy fallback code.)
 
-Product is **MyTaskbar**, bundle id **`local.mytaskbar`** — deliberately distinct from the original's
-`com.fpfxtknjju.wbgcdolfev`. **The bundle id is frozen**: TCC keys Accessibility grants on it.
+Product is **MyTaskbar**, bundle id **`io.gitlab.dave3991.mytaskbar`** — deliberately distinct from the
+original's `com.fpfxtknjju.wbgcdolfev`. **The bundle id is frozen**: TCC keys Accessibility grants on it,
+and `UserDefaults.standard` keys the saved bar order on it.
+
+> Changed from `local.mytaskbar` immediately before publication, and the reason is worth keeping: `local.*`
+> is a generic namespace nobody owns, so two unrelated apps could collide in both TCC and `UserDefaults`.
+> "Frozen" is exactly why it had to move *then* — the cost of changing it is one re-grant while the only
+> user is the author, and every installed user's grant once there are strangers. If a decision is
+> irreversible after release, the moment before release is not too late; it is the last time it is cheap.
 
 ## 2. Stack
 

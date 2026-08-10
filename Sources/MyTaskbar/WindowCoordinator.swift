@@ -126,7 +126,7 @@ final class WindowCoordinator {
     private var rediscoverToken = 0
     private var subscribed = false
     private var liveDisplays: Set<DisplayNumber> = []
-    private let log = Logger(subsystem: "local.mytaskbar", category: "model")
+    private let log = Logger(subsystem: "io.gitlab.dave3991.mytaskbar", category: "model")
 
     /// §3.2 drops the own-pid filter from the *CGWindowList* predicate, correctly: our
     /// panels sit above layer 0. It says nothing about the AX layer, where the same filter
@@ -1155,6 +1155,14 @@ final class WindowCoordinator {
         let summary = model.summary(
             mainDisplayID: source.mainDisplayID, liveDisplays: liveDisplays
         )
+        // `.public` **because this is `.debug`**: debug messages are not persisted, so they never
+        // reach the unified log's store or a sysdiagnose, and the app names here are exposed only
+        // to whoever is already streaming this machine's log. That buys the only view of bar
+        // composition there is — `[30: Finder×1 ChatGPT×1 DataGrip×1 TextEdit×1]` is what exposed
+        // the per-display ordering bug. `.private` would cost it outright: revealing private data
+        // needs an installed `com.apple.system.logging` profile, not a local flag.
+        // **Promote this to `.notice` and it must become `.private` in the same change** — at
+        // `.notice` it persists, and then it is a record of which apps the user runs and when.
         log.debug("model \(summary, privacy: .public)")
     }
 }

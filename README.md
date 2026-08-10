@@ -45,10 +45,19 @@ underneath it are shortened by exactly the bar's height, once, so nothing is stu
 - macOS 14 (Sonoma) or later
 - A Swift 6 toolchain (Xcode 16+)
 
+macOS 14 is the *declared* minimum (`Package.swift`, `LSMinimumSystemVersion`) and nothing in the code
+knowingly needs more. Be aware what has actually been exercised, though: development and all
+verification happened on **macOS 26.5.2, Apple Silicon, three displays**. macOS 14 and 15, and Intel
+Macs, are expected to work but are untested. The private symbols the bar uses for fullscreen detection
+and for mapping Accessibility elements to window ids are resolved with `dlsym` at runtime, and their
+absence is handled explicitly — if a macOS release moves them, the bar stays up and logs that it has
+stopped hiding over fullscreen Spaces, rather than crashing. Reports from other configurations are
+welcome.
+
 ## Build and run
 
 ```sh
-make app SIGN_IDENTITY="Apple Development: Your Name (TEAMID)"
+make app
 make run
 ```
 
@@ -56,28 +65,45 @@ Then grant **Accessibility** in System Settings → Privacy & Security → Acces
 the bar shows a single button that opens the right settings pane. Nothing else is requested — no
 Screen Recording, no Full Disk Access.
 
-> **Signing matters more than you'd expect.** `SIGN_IDENTITY` defaults to a certificate hash on the
-> author's machine, so **you must override it**. Use `codesign -v -d --list` or Keychain Access to
-> find yours. Ad-hoc signing (`SIGN_IDENTITY=-`) builds and runs, but macOS keys the Accessibility
-> grant to the binary's designated requirement, which for ad-hoc builds is a per-build cdhash — so
-> every rebuild silently revokes the grant and you re-approve it forever. A certificate-backed
-> identity gives a requirement based on the cert chain, which survives rebuilds.
+> **Signing matters more than you'd expect.** `make app` signs the bundle, auto-selecting your
+> `Apple Development` identity **if you have exactly one**. With none or several it stops and tells
+> you what to pass, rather than guessing — if you have both a personal and an employer identity,
+> "the first one" is not a safe choice. List yours with:
+>
+> ```sh
+> security find-identity -v -p codesigning
+> ```
+>
+> then `make app SIGN_IDENTITY=<SHA1>`.
+>
+> Ad-hoc signing (`make app SIGN_IDENTITY=-`) builds and runs, but macOS keys the Accessibility
+> grant to the binary's *designated requirement*, which for an ad-hoc build is a per-build cdhash —
+> so every rebuild silently revokes the grant and you re-approve it forever. A certificate-backed
+> identity gives a requirement based on the certificate chain, which survives rebuilds.
 
 `make clean` removes the build directory and the bundle.
 
 ## Tests
 
 ```sh
-swift test
+make check     # release build + swift test + structural invariant checks
+make mutate    # inject 107 known defects, assert each is caught by a test
 ```
 
 126 tests, no simulator or app bundle needed. The Accessibility layer sits behind a `WindowSource`
 protocol with a scriptable fake, so window creation, destruction, minimize, display moves, app
 termination and permission revocation are all driven deterministically in-process.
 
-The suite was also checked by mutation testing during development — 107 deliberate one-line defects
-injected across the reducer, coordinator, layout and menu code, each confirmed to be caught by at
-least one test.
+`make mutate` is the suite's own test: it injects 107 deliberate one-line defects across the reducer,
+coordinator, layout and menu code and asserts each one is caught. A probe whose target line has
+changed is an *inert* probe that reads exactly like a passing one, so the runner fails on a missing
+pattern rather than warning about it.
+
+`make check` also enforces the structural invariants that can be checked by inspection — no repeating
+timers, no window titles from CoreGraphics, and a reducer that imports nothing but Foundation.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the architecture, the seven invariants, and the traps that
+are easy to walk into.
 
 ---
 
@@ -130,9 +156,16 @@ broke one.
 
 ## Credits
 
-Inspired by [lawand.io/taskbar](https://lawand.io/taskbar/), which is a macOS app doing the same
-job. This is an independent implementation — the original has no public source, so nothing is shared
-beyond the idea.
+Inspired by [lawand.io/taskbar](https://lawand.io/taskbar/), a commercial macOS app doing the same
+job. **This project is not affiliated with, endorsed by, or derived from it.**
+
+It is an independent implementation. The original ships no source code, so none was available to copy
+and none was copied. To work out *which* actions a taskbar of this kind should offer, two things were
+used: the app's observable behaviour, and the names of the exported symbols in the shipped bundle
+(`closeHighlightedWindow`, `fullscreenHighlightedWindow`, and similar — these name the actions
+directly). That is inspection of an installed binary's symbol table to learn what features exist, not
+reuse of its implementation. Everything here was written from scratch; `PLAN.md` records the process
+in full, including this.
 
 A note on motivation, since it would be easy to imply otherwise: this project started from a
 suspicion that the original was expensive in `WindowServer`. **Measurement did not support that** —
@@ -142,4 +175,4 @@ someone else's problem.
 
 ## License
 
-None yet — add one before making this public.
+[MIT](LICENSE).

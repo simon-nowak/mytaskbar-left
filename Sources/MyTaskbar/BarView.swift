@@ -300,7 +300,7 @@ final class BarView: NSView {
         style.lineBreakMode = .byTruncatingTail
         return style
     }()
-    private let log = Logger(subsystem: "local.mytaskbar", category: "render")
+    private let log = Logger(subsystem: "io.gitlab.dave3991.mytaskbar", category: "render")
 
     /// The panel is opaque and this view fills it, so say so: otherwise AppKit widens every
     /// dirty rect into "redraw what is behind you too", which is the whole point of §6.10.
