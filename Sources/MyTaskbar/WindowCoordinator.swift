@@ -28,6 +28,12 @@ enum CoordinatorStatus: Equatable {
 /// chose — and then never again until something outside this app changes that geometry. An app
 /// that refuses outright is written to exactly once.
 ///
+/// **`observed` is therefore also the expiry**, and reading this type as "windows we have already
+/// handled" is the bug that shipped: an entry is a fact about one rect, and a window observed at a
+/// different one has left it behind. `shortenWindowsUnderTheBar` drops the entry there, which is
+/// the only reason a re-zoom or a monitor being reconnected — both of which restore a rect this
+/// table has already seen — do not leave the window under the bar until the next relaunch.
+///
 /// Keyed by *element* rather than by wid, in `TrackedApp` rather than on the coordinator: elements
 /// are never recycled, so a new window can never inherit a dead sibling's answer the way a reused
 /// `CGWindowID` could (finding 94's keying question, one layer over), and the whole table dies with
@@ -216,6 +222,20 @@ final class WindowCoordinator {
         // on EDR headroom changes, which HDR video does in bursts.
         case .screenParametersChanged:
             scheduleTagPass()
+            // **finding 35's shape, and the reason the debounced pass alone is not enough here.**
+            // `didChangeScreenParameters` is posted when the *display* layout changes, and
+            // WindowServer then spends the better part of a second relocating and rescaling windows
+            // onto whatever displays remain. The 250 ms pass therefore reads geometry that is still
+            // in motion: a window that ends up under the bar arrives there after we looked, and
+            // auto-resize waits for the next unrelated event to notice. Windows whose app posts no
+            // `kAXWindowMoved` for a WindowServer-driven move wait for an app activation.
+            //
+            // Deliberately `scheduleTagPass()` rather than a second `tagOnScreen()`: an EDR headroom
+            // change posts this notification in bursts during HDR video (finding 36), and routing
+            // the late one back through the same debounce collapses a whole burst into one pass —
+            // the extra cost of a storm is one no-op closure per notification, not one
+            // `CGWindowList` read per notification.
+            source.after(1.0) { [weak self] in self?.scheduleTagPass() }
 
         case .axMayBeUsableAgain:
             axMayBeUsableAgain()
@@ -996,7 +1016,9 @@ final class WindowCoordinator {
     ///    The second comparison means a bar height that ever reached zero degrades to doing nothing
     ///    rather than to growing a window.
     /// 5. **One write per (target, observed geometry)** — `ResizeAttempt`, which is what makes the
-    ///    loop terminate.
+    ///    loop terminate, and which expires as soon as the window is seen anywhere else. Both
+    ///    halves are load-bearing: without the ledger we spin, without the expiry a window is
+    ///    shortened once per launch and never again (see the expiry itself, below).
     ///
     /// Windows with no AX element (Electron, §3.2) are absent from `app.windows` and cannot be
     /// resized at all. Skipped silently: a log line for them would print on every pass forever.
@@ -1008,10 +1030,31 @@ final class WindowCoordinator {
         let onDisplay = Dictionary(tags.map { ($0.wid, $0.displayID) }, uniquingKeysWith: { a, _ in a })
         let bounds = Dictionary(displays.map { ($0.id, $0.bounds) }, uniquingKeysWith: { a, _ in a })
         for w in listed {
-            guard let displayID = onDisplay[w.wid], let strip = strips[displayID],
-                  !fullscreenDisplays.contains(displayID), let display = bounds[displayID],
-                  let app = tracked[w.pid],
+            guard let app = tracked[w.pid],
                   let element = app.windows.first(where: { $0.wid == w.wid })?.element
+            else { continue }
+            // **The ledger expires the moment the window is somewhere else, and this line is the
+            // whole of gate 5's second half.** An entry says "at *this* geometry, that write is
+            // already made" — a statement about one rect, not about the window for the rest of the
+            // session. Left permanent it tombstones the most repeatable rects macOS has: the zoom
+            // frame is deterministic, and a display reconnect restores window frames exactly, so a
+            // re-zoom or a dock/undock returns a window to a geometry already in the table and it
+            // is never written to again. That is the reported bug — the window sits under the bar
+            // until MyTaskbar is relaunched, because relaunching is what clears this table.
+            //
+            // Termination is untouched, because the two shapes that need the guard both leave the
+            // window *at* `observed`: an app that refuses outright never moves it, and an app that
+            // clamps settles on the geometry it chose (see `ResizeAttempt`). Only a window that has
+            // actually moved or been resized since drops its entry.
+            //
+            // Ahead of the display gates deliberately: a window parked on a bar-less display, or on
+            // one showing a fullscreen Space, must still expire — otherwise coming back is exactly
+            // the case above with an extra step.
+            if let attempt = app.resizeAttempts[element], attempt.observed != w.bounds {
+                app.resizeAttempts.removeValue(forKey: element)
+            }
+            guard let displayID = onDisplay[w.wid], let strip = strips[displayID],
+                  !fullscreenDisplays.contains(displayID), let display = bounds[displayID]
             else { continue }
             // Both edges in `kCGWindowBounds`' **top-left** space (§3.2): a display's bottom edge is
             // its `maxY` there, and the bar's two edges are that minus the strip's insets. The

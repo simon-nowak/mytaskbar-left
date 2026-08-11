@@ -1153,6 +1153,92 @@ final class WindowCoordinatorTests: XCTestCase {
         XCTAssertNotNil(coordinator.model.windows[100], "a refused resize costs the window nothing (I1)")
     }
 
+    /// **The reported bug: "I have to restart the taskbar to get my window out from under the
+    /// bar."** `ResizeAttempt`'s ledger is a fact about one *geometry*, and it was being read as a
+    /// fact about the *window* — kept for the life of the process. That makes every rect macOS
+    /// reproduces exactly a rect we write to once per launch and never again, and macOS reproduces
+    /// two of them constantly: the zoom frame is deterministic, and reconnecting a display restores
+    /// the frames windows had on it. So a monitor round trip — or, with no monitors involved at
+    /// all, the un-zoom/re-zoom below — puts the window back under the bar for good, and relaunching
+    /// is the only thing that clears the table. Hence the user's workaround.
+    ///
+    /// The middle step is the one that must be a *different* rect and must be checked: it is what
+    /// distinguishes "the window has moved on" from the two shapes the ledger genuinely guards, both
+    /// of which leave the window sitting at `observed` — the refusing app above, and the clamping
+    /// app in the test before it. Neither loosens here; this test only asserts the third case.
+    func testAWindowReturningToAGeometryWeAlreadyShortenedIsShortenedAgain() {
+        let fake = FakeWindowSource()
+        let element = zoomedWindowUnderTheBar(fake)
+
+        let coordinator = started(fake)
+        XCTAssertEqual(fake.sizeWrites.count, 1, "zoomed, so it is shortened once to begin with")
+        XCTAssertEqual(fake.onScreen.first?.bounds.height, 1050)
+
+        // The user un-zooms: a rect that reaches nowhere near the bar.
+        fake.onScreen = [
+            ListedWindow(wid: 100, pid: 101, bounds: Rect(x: 200, y: 100, width: 800, height: 600))
+        ]
+        XCTAssertTrue(fake.deliverFromWindow(kAXWindowResizedNotification, element))
+        fake.drain()
+        XCTAssertEqual(fake.sizeWrites.count, 1, "a window nowhere near the bar is not touched")
+
+        // And zooms again — the identical rect, which is the whole point.
+        fake.onScreen = [
+            ListedWindow(wid: 100, pid: 101, bounds: Rect(x: 0, y: 0, width: 1920, height: 1080))
+        ]
+        XCTAssertTrue(fake.deliverFromWindow(kAXWindowResizedNotification, element))
+        fake.drain()
+
+        XCTAssertEqual(
+            fake.sizeWrites.count, 2,
+            "the ledger entry expired when the window moved: the re-zoomed window is shortened again"
+        )
+        XCTAssertEqual(fake.sizeWrites.last?.height, 1050, "to the bar's top edge, as before")
+        XCTAssertEqual(fake.onScreen.first?.bounds.y, 0, "and still never moved (I7)")
+        XCTAssertNotNil(coordinator.model.windows[100])
+    }
+
+    /// **The other half of the monitor-swap report: the debounced pass reads geometry that is still
+    /// in motion.** `didChangeScreenParameters` is posted when the display layout changes, and
+    /// WindowServer then takes the better part of a second to relocate and rescale windows onto
+    /// whatever displays remain — so the window that ends up under the bar arrives there after the
+    /// 250 ms pass has already looked. finding 35's one-shot second pass, which `didWake` already
+    /// uses for the same reason, is what catches it.
+    ///
+    /// The virtual clock is what makes this testable at all: the world changes at 0.5 s, between the
+    /// debounced pass and the late one, and **no further event is sent** — which is the whole claim.
+    /// Without the late pass this window waits for an app activation to be noticed, and that is the
+    /// "restart the taskbar" symptom by a second route.
+    func testAWindowWindowServerRelocatesLateAfterADisplayChangeIsStillMadeRoomFor() {
+        let fake = FakeWindowSource()
+        fake.barStrips = [1: BarStrip(bottom: 0, top: 30)]
+        fake.addApp(101)
+        fake.addWindow(pid: 101, wid: 100, title: "Doc")
+        fake.onScreen = [
+            ListedWindow(wid: 100, pid: 101, bounds: Rect(x: 0, y: 0, width: 800, height: 600))
+        ]
+
+        let coordinator = started(fake)
+        XCTAssertTrue(fake.sizeWrites.isEmpty, "nothing reaches the bar to begin with")
+
+        fake.send(.screenParametersChanged)
+        // WindowServer finishes moving windows half a second in: after the debounced pass, before
+        // the late one. Scheduled on the same virtual clock the coordinator's own delays use.
+        fake.after(0.5) {
+            fake.onScreen = [
+                ListedWindow(wid: 100, pid: 101, bounds: Rect(x: 0, y: 0, width: 1920, height: 1080))
+            ]
+        }
+        fake.drain()
+
+        XCTAssertEqual(
+            fake.sizeWrites.count, 1,
+            "the late pass finds the window WindowServer had not moved yet when the first pass ran"
+        )
+        XCTAssertEqual(fake.sizeWrites.first?.height, 1050, "shortened to the bar's top edge")
+        XCTAssertNotNil(coordinator.model.windows[100])
+    }
+
     // MARK: - 13 / M4 §11b — a pinned app's slot survives everything I5 protects against
     //
     // These are the clause the whole feature exists for. §11b's amended I5 says an app the user has
