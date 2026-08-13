@@ -360,12 +360,16 @@ final class BarView: NSView {
     }
 
     private func draw(_ item: BarItem, in frame: NSRect, hovered: Bool) {
-        var chip = frame.insetBy(dx: 1, dy: 3)
+        let chip = frame.insetBy(dx: 1, dy: 3)
+        // XP's spacing: **one gap width everywhere, and the group divider lives inside it.** The
+        // 1 pt inset leaves exactly 2 pt between two chips, and `frame.minX` is the middle of that
+        // gap — the previous chip ends 1 pt before it, this one starts 1 pt after — so the hairline
+        // needs no room reserved for it. It used to get 3 pt of its own, which made every app
+        // boundary a 6 pt trench and spent that width on nothing. The boundary is still marked, by
+        // the divider rather than by the trench.
         if item.startsGroup, frame.minX > BarLayout.padding {
             NSColor.separatorColor.setFill()
             NSRect(x: frame.minX, y: 6, width: 1, height: frame.height - 12).fill()
-            chip.origin.x += 3
-            chip.size.width -= 3
         }
         guard chip.width > 4 else { return }
 
