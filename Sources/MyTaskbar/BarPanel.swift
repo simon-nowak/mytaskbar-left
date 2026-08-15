@@ -12,7 +12,16 @@ extension NSScreen {
 }
 
 final class BarPanel: NSPanel {
-    let bar = BarView(frame: .zero)
+    /// §12 (M5): the panel's content is a container, not the bar itself. The bar is still the
+    /// whole width on every display that has no Start button, and `bar` stays the property every
+    /// caller already uses — the split is invisible from here outwards.
+    private let content = BarContentView(frame: .zero)
+    var bar: BarView { content.bar }
+    var start: StartButtonView { content.start }
+
+    /// The main display can change under us — a dock cycle moved the menu bar between displays on
+    /// this machine — so this is set on every `place()` pass rather than decided once at creation.
+    func setShowsStart(_ shows: Bool) { content.showsStart = shows }
 
     init(frame: NSRect) {
         super.init(
@@ -56,7 +65,7 @@ final class BarPanel: NSPanel {
         acceptsMouseMovedEvents = true
         // No `canBecomeKey`/`canBecomeMain` overrides: both are already false for a
         // borderless non-activating panel, so they would be no-ops (§3.3).
-        contentView = bar
+        contentView = content
     }
 
     /// §3.3's fullscreen hide, one display's worth (finding 32).

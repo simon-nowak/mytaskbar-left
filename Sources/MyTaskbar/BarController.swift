@@ -44,6 +44,10 @@ final class BarController: NSObject {
     /// back to. Snapshotted on the first reorder step rather than on a press, so a plain click
     /// stores nothing and cancels nothing.
     private var orderBeforeDrag: [String]?
+    /// §12 (M5). Owned here rather than by the panel: exactly one menu exists no matter how many
+    /// bars do, and every event that must close it — a Space change, a display change, a wake, a
+    /// gesture on the bar — already arrives at this object.
+    private let startMenu = StartMenu()
     private let log = Logger(subsystem: "io.gitlab.dave3991.mytaskbar", category: "bar")
 
     /// M4 (§11b): the app's **first and only** persisted state. An ordered list of bundle
@@ -65,6 +69,15 @@ final class BarController: NSObject {
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(didWake),
             name: NSWorkspace.didWakeNotification, object: nil)
+        // §12: the menu is not `.canJoinAllSpaces`, so a Space switch would otherwise leave it
+        // open on a Space the user is no longer looking at.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(closeStartMenu),
+            name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        startMenu.onOpenChanged = { [weak self] open in
+            guard let self else { return }
+            for panel in self.panels.values { panel.start.isOn = open }
+        }
         // finding 40: with dirty-rect-only redraws there is otherwise no trigger, and the
         // bars would keep light colours on a dark desktop until something unrelated
         // repainted. `BarView.viewDidChangeEffectiveAppearance` covers the same ground with
@@ -83,10 +96,18 @@ final class BarController: NSObject {
     // MARK: - Placement
 
     @objc private func screenParametersDidChange() {
+        // Closed **now**, not after the debounce: `place()` is 250 ms away and the menu is
+        // positioned against geometry that has already stopped being true.
+        closeStartMenu()
         schedulePlace()
     }
 
+    @objc private func closeStartMenu() {
+        startMenu.close()
+    }
+
     @objc private func didWake() {
+        closeStartMenu()
         place()
         // finding 35: the wake notification *precedes* the display layout change, so one
         // extra one-shot pass afterwards. I2 permits one-shot; nothing here repeats.
@@ -104,11 +125,15 @@ final class BarController: NSObject {
 
     private func place() {
         var live: Set<DisplayNumber> = []
+        // §12: whichever display is main *now*. Read per pass, because it moves — a dock cycle on
+        // this machine handed the menu bar from the 32" display to the laptop.
+        let main = CGMainDisplayID()
         for screen in NSScreen.screens {
             guard let id = screen.barDisplayID else { continue }
             live.insert(id)
             let frame = BarPanel.frame(for: screen)
             if let panel = panels[id] {
+                panel.setShowsStart(id == main)
                 // finding 36: move only on a real difference. An EDR headroom change posts
                 // the same notification with identical geometry, and this is where that
                 // storm stops.
@@ -122,6 +147,8 @@ final class BarController: NSObject {
                 // identities, and the model's per-display order is not derivable from those.
                 panel.bar.onGesture = { [weak self] outcome in self?.handle(outcome, on: id) }
                 panel.bar.onMenu = { [weak self] item in self?.makeMenu(for: item) }
+                panel.start.onPress = { [weak self] in self?.toggleStart(on: id) }
+                panel.setShowsStart(id == main)
                 panels[id] = panel
                 panel.orderFront(nil)
                 log.notice("panel created for display \(id) w=\(Int(frame.width))")
@@ -152,6 +179,11 @@ final class BarController: NSObject {
         // re-ordered for a display that is *currently* fullscreen gets the right alpha without
         // a second code path.
         let fullscreen = coordinator.fullscreenDisplays
+        // §12, and **the guard is the whole point**: `refresh()` runs on every model change, which
+        // iTerm2's title spinner makes about once a second forever. Closing the menu from here
+        // unconditionally would shut it a beat after it opened, every time. It closes only when the
+        // bar it is anchored to is itself going invisible.
+        if startMenu.isOpen, fullscreen.contains(CGMainDisplayID()) { closeStartMenu() }
         for (id, panel) in panels {
             panel.setHidden(fullscreen.contains(id))
             // §5 / F8: one item on *every* bar while untrusted, never three empty ones. A
@@ -171,7 +203,24 @@ final class BarController: NSObject {
 
     /// One dispatcher for everything a press on the bar can turn out to be. `BarDragGesture` has
     /// already decided which; this only carries it out.
+    /// §12: the menu hangs off the left `buttonWidth` of that display's bar panel, in screen
+    /// coordinates. Taken from the panel's own frame rather than from the screen's, so it is the
+    /// same rectangle the button was drawn into however the bar was placed.
+    private func toggleStart(on display: DisplayNumber) {
+        guard let panel = panels[display],
+              let screen = NSScreen.screens.first(where: { $0.barDisplayID == display })
+        else { return }
+        startMenu.toggle(
+            anchor: NSRect(
+                x: panel.frame.minX, y: panel.frame.minY,
+                width: StartLayout.buttonWidth, height: panel.frame.height),
+            on: screen)
+    }
+
     private func handle(_ outcome: BarGestureOutcome, on display: DisplayNumber) {
+        // Any real gesture on the bar dismisses the menu. The bar panel never becomes key, so
+        // nothing else on this path would.
+        closeStartMenu()
         switch outcome {
         case .none:
             break
@@ -498,11 +547,16 @@ final class BarController: NSObject {
     /// finding 84. A detached `/bin/sh` child, because `NSWorkspace.openApplication` is async and
     /// our own termination would cancel it.
     ///
-    /// **The child waits for our pid to exit** (5 s cap) instead of guessing with `sleep 1`, and
-    /// that is what removes the `open` vs `open -n` decision: in the normal case we are gone
-    /// before it runs, so plain `open` launches a fresh instance. If termination stalls, the loop
-    /// caps out and `open` merely *activates* the still-running instance — "restart didn't
-    /// restart", which is visible and harmless.
+    /// **The child waits for our pid to exit** instead of guessing with `sleep 1`, and that is what
+    /// removes the `open` vs `open -n` decision: in the normal case we are gone before it runs, so
+    /// plain `open` launches a fresh instance.
+    ///
+    /// **The cap is 30 s, and it used to be 5.** The old comment called capping out "visible and
+    /// harmless" — it is neither. `open` then activates the still-running instance and does not
+    /// launch anything; a moment later termination finally completes and the user is left with **no
+    /// taskbar at all** and no way back except Finder. Reported once, from a build where quitting
+    /// evidently took longer than five seconds. A longer wait costs a lingering `sh` in the rare
+    /// stall and removes the only path where Restart can end with nothing running.
     ///
     /// **`-n` is deliberately absent, and the wait loop is what makes that safe.** Do not "fix"
     /// the bare `open` by adding `-n`: that makes two taskbars across three displays
@@ -516,7 +570,7 @@ final class BarController: NSObject {
         child.executableURL = URL(fileURLWithPath: "/bin/sh")
         child.arguments = [
             "-c",
-            "n=0; while kill -0 \"$1\" 2>/dev/null && [ $n -lt 50 ]; do sleep 0.1; n=$((n+1)); done; exec /usr/bin/open \"$0\"",
+            "n=0; while kill -0 \"$1\" 2>/dev/null && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); done; exec /usr/bin/open \"$0\"",
             Bundle.main.bundlePath,
             String(ProcessInfo.processInfo.processIdentifier),
         ]
