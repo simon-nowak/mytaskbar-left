@@ -81,7 +81,8 @@ Screen Recording, no Full Disk Access.
 > so every rebuild silently revokes the grant and you re-approve it forever. A certificate-backed
 > identity gives a requirement based on the certificate chain, which survives rebuilds.
 
-`make clean` removes the build directory and the bundle.
+`make launch` starts the bundle you already built, without a rebuild. `make clean` removes the build
+directory and the bundle. `make` on its own lists every target.
 
 ## Tests
 

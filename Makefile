@@ -13,12 +13,18 @@ APP = MyTaskbar.app
 # for a throwaway build via `make app SIGN_IDENTITY=-`.
 SIGN_IDENTITY ?=
 
-.PHONY: build app run clean check mutate
+.DEFAULT_GOAL := help
 
-build:
+.PHONY: help build app run launch clean check mutate
+
+help:  ## List the targets
+	@grep -hE '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) \
+	  | awk 'BEGIN {FS = ":.*?## "}; {printf "  make %-8s %s\n", $$1, $$2}'
+
+build:  ## Release build of the binary
 	swift build -c release
 
-app: build
+app: build  ## Build, bundle and sign the .app
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
 	cp .build/release/MyTaskbar $(APP)/Contents/MacOS/MyTaskbar
 	cp Resources/Info.plist $(APP)/Contents/Info.plist
@@ -45,15 +51,22 @@ app: build
 	echo "codesign: $(APP) <- $$id"; \
 	codesign --force --sign "$$id" $(APP)
 
-run: app
+run: app  ## Build the bundle, then launch it
 	open $(APP)
 
-clean:
+launch:  ## Launch the bundle that is already built
+	@if [ ! -d $(APP) ]; then \
+	  echo "make: $(APP) is not built yet, run: make app" >&2; \
+	  exit 1; \
+	fi
+	open $(APP)
+
+clean:  ## Remove the build directory and the bundle
 	rm -rf .build $(APP)
 
-check: build
+check: build  ## Release build + swift test + structural invariant checks
 	swift test
 	bash scripts/check-invariants.sh
 
-mutate:
+mutate:  ## Inject the known defects, assert each one is caught
 	bash scripts/mutate.sh
