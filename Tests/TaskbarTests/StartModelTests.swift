@@ -109,6 +109,43 @@ final class StartModelTests: XCTestCase {
             "the helper inside Top.app must be invisible — the scan never enters a bundle")
     }
 
+    // MARK: - All Apps columns
+
+    /// A folder remains a folder in the visible column. Its children are not flattened into
+    /// the top level; they remain available for the next column or drill-in view.
+    func testFolderSurvivesColumnWrapping() {
+        let nested = AppMenuNode.app(AppEntry(name: "Ada", url: url("/Suite/Ada.app")))
+        let nodes: [AppMenuNode] = [
+            .group("Suite", [nested]),
+            .app(AppEntry(name: "Zed", url: url("/Zed.app"))),
+        ]
+        let columns = appMenuColumns(nodes: nodes, rowsPerColumn: 1)
+        XCTAssertEqual(columns.map(\.count), [1, 1])
+        guard case .group(let name, let children) = columns[0][0] else {
+            return XCTFail("first row must still be a folder")
+        }
+        XCTAssertEqual(name, "Suite")
+        XCTAssertEqual(children, [nested])
+    }
+
+    /// Each column fills top to bottom before the next starts to its right, with no dropped or
+    /// reordered rows — including folders.
+    func testColumnSplitIsColumnMajorAndComplete() {
+        let nodes: [AppMenuNode] = (1...7).map {
+            .app(AppEntry(name: "A\($0)", url: url("/A\($0).app")))
+        }
+        let columns = appMenuColumns(nodes: nodes, rowsPerColumn: 3)
+        XCTAssertEqual(columns.map(\.count), [3, 3, 1])
+        XCTAssertEqual(columns.flatMap { $0 }, nodes)
+    }
+
+    func testColumnSplitDegradesSafelyAtTheEdges() {
+        XCTAssertTrue(appMenuColumns(nodes: [], rowsPerColumn: 3).isEmpty)
+        XCTAssertEqual(appMenuColumns(
+            nodes: [.app(AppEntry(name: "A", url: url("/A.app")))], rowsPerColumn: 0
+        ).count, 1)
+    }
+
     // MARK: - Pinned and most-used
 
     /// **The drop arithmetic, which is the one piece of this feature that has already shipped as a

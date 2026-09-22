@@ -122,6 +122,16 @@ func appMenuNodes(apps: [AppEntry], groups: [(String, [AppMenuNode])]) -> [AppMe
     return folders + appEntries(from: apps.map(\.url)).map(AppMenuNode.app)
 }
 
+/// Wrap one level of the Programs tree column by column. Folder nodes stay folders: selecting
+/// one shows its children in another level, rather than flattening every app into the first list.
+func appMenuColumns(nodes: [AppMenuNode], rowsPerColumn: Int) -> [[AppMenuNode]] {
+    guard !nodes.isEmpty else { return [] }
+    let rows = max(1, rowsPerColumn)
+    return stride(from: 0, to: nodes.count, by: rows).map {
+        Array(nodes[$0..<min($0 + rows, nodes.count)])
+    }
+}
+
 /// The pure half: filter, de-duplicate, sort. Split from the scan so the rules are assertable
 /// with a list of paths instead of a machine.
 ///

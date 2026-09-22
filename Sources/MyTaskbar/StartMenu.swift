@@ -92,11 +92,11 @@ final class StartButtonView: NSView {
 
         let dot: CGFloat = 8
         let gap: CGFloat = 4
-        var x = chip.midX - (3 * dot + 2 * gap) / 2
+        var dotX = chip.midX - (3 * dot + 2 * gap) / 2
         for colour in [NSColor.systemRed, .systemYellow, .systemGreen] {
             colour.setFill()
-            NSBezierPath(ovalIn: NSRect(x: x, y: chip.midY - dot / 2, width: dot, height: dot)).fill()
-            x += dot + gap
+            NSBezierPath(ovalIn: NSRect(x: dotX, y: chip.midY - dot / 2, width: dot, height: dot)).fill()
+            dotX += dot + gap
         }
     }
 }
@@ -171,9 +171,7 @@ final class RowMenuTableView: NSTableView {
     }
 }
 
-/// A view that reports the cursor arriving. Two of these drive the flyout: entering `All Apps`
-/// opens it, entering the lists above closes it — which is exactly XP's behaviour and is why the
-/// flyout needs no timer to decide it has been abandoned (I2).
+/// A view that reports the cursor arriving. Entering `All Apps` opens the flyout without a timer.
 @MainActor
 class HoverView: NSView {
     var onEnter: (() -> Void)?
@@ -224,68 +222,6 @@ final class AllAppsRowView: HoverView {
     }
 }
 
-/// One app row inside the All Apps tree, as a **custom menu-item view** rather than a plain
-/// `NSMenuItem`.
-///
-/// The reason is measured, not stylistic: `NSMenu` runs its own tracking loop that consumes events
-/// before `NSApp.sendEvent`, so `NSEvent.addLocalMonitorForEvents` never sees a right-click inside
-/// a menu (verified — the monitor did not fire once), and `NSMenuItem` has no context-menu hook of
-/// its own. A view inside the item is the one place AppKit still delivers mouse events, so it is
-/// the only way a right-click on a row in the tree can mean anything.
-///
-/// What it costs, stated plainly: this row draws its own highlight and its own hover tracking, and
-/// AppKit's type-select and arrow-key navigation do not apply to custom views. Folder rows are
-/// left as ordinary items, so the tree's structure still behaves natively.
-@MainActor
-final class AppMenuRowView: NSView {
-    private let entry: AppEntry
-    private let onOpen: (URL) -> Void
-    private let onContext: (URL) -> Void
-    private var hovered = false {
-        didSet { if hovered != oldValue { needsDisplay = true } }
-    }
-    private var area: NSTrackingArea?
-
-    init(entry: AppEntry, width: CGFloat, onOpen: @escaping (URL) -> Void,
-         onContext: @escaping (URL) -> Void) {
-        self.entry = entry
-        self.onOpen = onOpen
-        self.onContext = onContext
-        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 22))
-    }
-
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError("not used") }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let area { removeTrackingArea(area) }
-        let new = NSTrackingArea(
-            rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self)
-        addTrackingArea(new)
-        area = new
-    }
-
-    override func mouseEntered(with event: NSEvent) { hovered = true }
-    override func mouseExited(with event: NSEvent) { hovered = false }
-    override func mouseUp(with event: NSEvent) { onOpen(entry.url) }
-    override func rightMouseDown(with event: NSEvent) { onContext(entry.url) }
-
-    override func draw(_ dirtyRect: NSRect) {
-        if hovered {
-            NSColor.selectedContentBackgroundColor.setFill()
-            bounds.insetBy(dx: 4, dy: 0).fill()
-        }
-        let icon = NSWorkspace.shared.icon(forFile: entry.url.path)
-        icon.draw(in: NSRect(x: 20, y: bounds.midY - 8, width: 16, height: 16))
-        NSString(string: entry.name).draw(
-            at: NSPoint(x: 42, y: bounds.midY - 8),
-            withAttributes: [
-                .font: NSFont.menuFont(ofSize: 13),
-                .foregroundColor: hovered ? NSColor.selectedMenuItemTextColor : .labelColor,
-            ])
-    }
-}
-
 /// Owns the menu: its panel, its lists, the flyout, and the state that decides when it closes.
 @MainActor
 final class StartMenu: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
@@ -302,6 +238,7 @@ final class StartMenu: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSM
     private let panel = StartPanel(
         contentRect: NSRect(x: 0, y: 0, width: StartLayout.menuWidth, height: StartLayout.menuHeight),
         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    private let allAppsFlyout = AllAppsFlyout()
     private let pinnedTable = RowMenuTableView()
     private let usedTable = RowMenuTableView()
     private let foldersTable = RowMenuTableView()
@@ -320,15 +257,9 @@ final class StartMenu: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSM
     private var pinnedApps: [AppEntry] = []
     private var usedApps: [AppEntry] = []
     private var folders: [FolderEntry] = []
-    /// Built the first time All Apps is opened and dropped when the menu closes: the directory
-    /// scan is the one expensive thing here, and the common case — click Start, click a pinned app
-    /// — must not pay for it.
-    private var allAppsMenu: NSMenu?
-    private var allAppsTracking = false
     private var actionMenuTracking = false
     private static let actionMenuID = NSUserInterfaceItemIdentifier("start.actions")
     private var clickMonitor: Any?
-    private var rightClickedApp: URL?
     private var pendingRestart: (pid: pid_t, url: URL)?
     private let log = Logger(subsystem: "io.gitlab.dave3991.mytaskbar", category: "start")
 
@@ -367,9 +298,9 @@ final class StartMenu: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSM
     func open(anchor: NSRect, on screen: NSScreen) {
         reloadLists()
         let visible = screen.visibleFrame
-        let x = min(max(visible.minX, anchor.minX), visible.maxX - StartLayout.menuWidth)
-        let y = min(anchor.maxY, visible.maxY - StartLayout.menuHeight)
-        panel.setFrameOrigin(NSPoint(x: x, y: max(visible.minY, y)))
+        let originX = min(max(visible.minX, anchor.minX), visible.maxX - StartLayout.menuWidth)
+        let originY = min(anchor.maxY, visible.maxY - StartLayout.menuHeight)
+        panel.setFrameOrigin(NSPoint(x: originX, y: max(visible.minY, originY)))
         panel.makeKeyAndOrderFront(nil)
         installClickMonitor()
         onOpenChanged?(true)
@@ -379,10 +310,8 @@ final class StartMenu: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSM
     }
 
     func close() {
+        allAppsFlyout.close()
         guard isOpen else { return }
-        allAppsMenu?.cancelTracking()
-        // Dropped rather than kept: an app installed since must show up next time.
-        allAppsMenu = nil
         removeClickMonitor()
         panel.orderOut(nil)
         onOpenChanged?(false)
@@ -400,13 +329,12 @@ final class StartMenu: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSM
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                // **Never while one of our own menus is tracking.** A menu's tracking loop takes
-                // the mouse outside the normal window routing, so a right-click on a row inside
-                // the All Apps tree can reach this monitor as though it had landed in another
-                // application — and closing here means the action menu never appears, because the
-                // presentation loop checks `isOpen` first. Reported as "I right-click an app and
-                // the whole thing disappears", and this guard is the whole of it.
-                guard !self.allAppsTracking, !self.actionMenuTracking else { return }
+                // The context menu is a separate NSMenu tracking loop. It must not dismiss either
+                // panel while that menu is open, and clicks inside the two Start surfaces are not
+                // outside-click dismissals.
+                guard !self.actionMenuTracking else { return }
+                let point = NSEvent.mouseLocation
+                guard !self.panel.frame.contains(point), !self.allAppsFlyout.contains(point) else { return }
                 self.close()
             }
         }
@@ -419,287 +347,27 @@ final class StartMenu: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSM
 
     // MARK: - All Apps
 
-    /// **XP's Programs tree, and it is an `NSMenu` because that is what an `NSMenu` is.** Folders
-    /// become submenus that open on hover, arrow keys and type-select work, a list taller than the
-    /// display scrolls itself, and dismissal is AppKit's problem — every one of which would be
-    /// hand-rolled machinery in a panel of tables. The same call presents the bar's own right-click
-    /// menus from this same non-activating panel, so it is a proven path here (I4 intact).
-    ///
-    /// ponytail: no hover-*close*. A tracking menu owns the mouse, so moving back into the lists
-    /// cannot be noticed the way it was with a panel; the menu closes on a click, on Escape, or on
-    /// picking something. That is native behaviour, and the alternative is re-implementing menu
-    /// tracking.
-    private func popUpAllApps() {
-        // `popUp` is synchronous — it runs a tracking loop and returns when the menu is dismissed
-        // — so this flag is what stops a second hover of the row, delivered while the first menu is
-        // still up, from stacking another one on top of it.
-        guard isOpen, !allAppsTracking else { return }
-        let menu = allAppsMenu ?? buildAppMenu(scanAppMenu(roots: applicationRoots()))
-        allAppsMenu = menu
-        log.notice("all-apps menu: \(menu.numberOfItems, privacy: .public) rows at the top level")
-        allAppsTracking = true
-        // **The tree is re-shown after every context menu, and that loop is the feature.** A
-        // right-click has to end the tree's tracking — AppKit will not present a second menu from
-        // inside the first one's loop — so without this, right-clicking one app closes the whole
-        // list and the user has to hover `All Apps` again to reach the next one. Each `popUp` is
-        // synchronous, so "afterwards" is simply the next line.
-        //
-        // The two exits are the two things that should end the list: no right-click happened (the
-        // user dismissed or launched something), or an action closed the Start menu underneath us
-        // — Open, Restart, Quit, Show in Finder and Uninstall all do. Pin and Unpin deliberately do
-        // not, so the tree comes back and a second app can be pinned without starting over.
-        while true {
-            rightClickedApp = nil
-            // Top-left of the menu at the row's top-right corner, so it flies out to the side
-            // exactly like the submenus inside it.
-            menu.popUp(
-                positioning: nil,
-                at: NSPoint(x: allAppsRow.bounds.maxX, y: allAppsRow.bounds.maxY), in: allAppsRow)
-            guard let url = rightClickedApp, isOpen else { break }
-            appActionMenu(for: appEntry(path: url.path), isPinned: pinned.contains(url.path))
-                .popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
-            guard isOpen else { break }
-        }
-        rightClickedApp = nil
-        allAppsTracking = false
+    private func showAllApps() {
+        guard isOpen, !allAppsFlyout.isVisible,
+              let screen = NSScreen.screens.first(where: { $0.frame.intersects(panel.frame) })
+        else { return }
+        let anchor = panel.convertToScreen(allAppsRow.convert(allAppsRow.bounds, to: nil))
+        allAppsFlyout.show(
+            nodes: scanAppMenu(roots: applicationRoots()),
+            anchor: anchor, beside: panel.frame, on: screen,
+            onOpen: { [weak self] url in self?.launch(url) },
+            onContextMenu: { [weak self] app in
+                guard let self else { return nil }
+                return self.appActionMenu(for: app, isPinned: self.pinned.contains(app.url.path))
+            })
     }
 
-    private func buildAppMenu(_ nodes: [AppMenuNode]) -> NSMenu {
-        let menu = NSMenu()
-        menu.delegate = self
-        for node in nodes {
-            switch node {
-            case .app(let entry):
-                let item = NSMenuItem()
-                item.representedObject = entry.url
-                item.view = AppMenuRowView(
-                    entry: entry, width: 260,
-                    onOpen: { [weak self] url in
-                        self?.allAppsMenu?.cancelTracking()
-                        self?.launch(url)
-                    },
-                    onContext: { [weak self] url in
-                        // Recorded and deferred, never presented from here: a second menu opened
-                        // inside the first one's tracking loop is a menu that cannot be dismissed.
-                        // `popUpAllApps` presents it once `popUp` has returned.
-                        self?.rightClickedApp = url
-                        self?.allAppsMenu?.cancelTracking()
-                    })
-                menu.addItem(item)
-            case .group(let name, let items):
-                let item = NSMenuItem(title: name, action: nil, keyEquivalent: "")
-                item.submenu = buildAppMenu(items)
-                menu.addItem(item)
-            }
-        }
-        return menu
-    }
-
-    /// Icons for **the one submenu about to be shown**, not for all 162 apps at build time. Same
-    /// rule the tables follow, and the same reason: `icon(forFile:)` is a LaunchServices round trip
-    /// and a few hundred of them land between the hover and the menu appearing.
     func menuWillOpen(_ menu: NSMenu) {
-        guard menu.identifier != StartMenu.actionMenuID else {
-            actionMenuTracking = true
-            return
-        }
-        for item in menu.items where item.image == nil {
-            if let url = item.representedObject as? URL {
-                let icon = NSWorkspace.shared.icon(forFile: url.path)
-                icon.size = NSSize(width: 16, height: 16)
-                item.image = icon
-            } else if item.submenu != nil {
-                item.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
-            }
-        }
+        if menu.identifier == StartMenu.actionMenuID { actionMenuTracking = true }
     }
 
     func menuDidClose(_ menu: NSMenu) {
         if menu.identifier == StartMenu.actionMenuID { actionMenuTracking = false }
-    }
-
-    // MARK: - Actions
-
-    @objc private func appActivated(_ note: Notification) {
-        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              let url = app.bundleURL, app.processIdentifier != ProcessInfo.processInfo.processIdentifier
-        else { return }
-        usage[url.standardizedFileURL.path, default: 0] += 1
-        UserDefaults.standard.set(usage, forKey: StartMenu.usageKey)
-    }
-
-    private func launch(_ url: URL) {
-        // Closed **first**: launching activates the other app, and a still-visible key panel would
-        // be left floating over it.
-        close()
-        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
-    }
-
-    @objc private func appClicked(_ sender: Any?) {
-        guard let table = sender as? NSTableView, let apps = entries(for: table) else { return }
-        let row = table.clickedRow
-        guard row >= 0, row < apps.count else { return }
-        launch(apps[row].url)
-    }
-
-    @objc private func folderClicked(_ sender: Any?) {
-        let row = foldersTable.clickedRow
-        guard row >= 0, row < folders.count else { return }
-        let folder = folders[row]
-        close()
-        guard folder.exists else {
-            log.notice("start folder missing: \(folder.url.path, privacy: .private)")
-            return
-        }
-        // **The whole of "reuse the existing Finder window".** Measured on macOS 26.5: opening a
-        // folder Finder already shows raises that window and creates nothing; opening one it does
-        // not show makes a window. Finder's own tab preference decides window-versus-tab, which is
-        // the user's setting to make and not ours to defeat.
-        NSWorkspace.shared.open(folder.url)
-    }
-
-    /// **I4's one sanctioned exception, and it is deliberate.** A file chooser that cannot come to
-    /// the front is unusable, so this activates MyTaskbar — the only place in the app that does.
-    /// It is safe where the invariant is aimed: I4 exists so that *clicking a taskbar button*
-    /// never steals focus from the window being raised. This is a modal chooser the user asked for
-    /// by name, and the panel that owns it is closed before it opens.
-    @objc private func addFolderClicked(_ sender: Any?) {
-        close()
-        let chooser = NSOpenPanel()
-        chooser.canChooseFiles = false
-        chooser.canChooseDirectories = true
-        chooser.allowsMultipleSelection = false
-        chooser.prompt = "Add to Start"
-        NSApp.activate()
-        chooser.begin { [weak self] response in
-            MainActor.assumeIsolated {
-                guard let self, response == .OK, let url = chooser.url else { return }
-                self.userAdded = folderPaths(adding: url.path, to: self.userAdded)
-                UserDefaults.standard.set(self.userAdded, forKey: StartMenu.foldersKey)
-                self.reloadLists()
-            }
-        }
-    }
-
-    private func pin(path: String, at index: Int) {
-        pinned = pinnedPaths(adding: path, at: index, to: pinned)
-        UserDefaults.standard.set(pinned, forKey: StartMenu.pinnedKey)
-        reloadLists()
-    }
-
-    private func unpin(path: String) {
-        pinned = pinnedPaths(removing: path, from: pinned)
-        UserDefaults.standard.set(pinned, forKey: StartMenu.pinnedKey)
-        reloadLists()
-    }
-
-    @objc private func pinClicked(_ sender: NSMenuItem) {
-        guard let path = sender.representedObject as? String else { return }
-        pin(path: path, at: pinned.count)
-    }
-
-    @objc private func unpinClicked(_ sender: NSMenuItem) {
-        guard let path = sender.representedObject as? String else { return }
-        unpin(path: path)
-    }
-
-    @objc private func removeFolderClicked(_ sender: NSMenuItem) {
-        guard let path = sender.representedObject as? String else { return }
-        userAdded = folderPaths(removing: path, from: userAdded)
-        UserDefaults.standard.set(userAdded, forKey: StartMenu.foldersKey)
-        reloadLists()
-    }
-
-    // MARK: - State
-
-    private func reloadLists() {
-        pinnedApps = pinned.map(appEntry(path:))
-        usedApps = mostUsedPaths(
-            usage: usage, excluding: pinned, limit: StartLayout.mostUsedLimit
-        ).map(appEntry(path:))
-        folders = folderEntries(
-            defaults: defaultFolderURLs(), userAdded: userAdded,
-            exists: { FileManager.default.fileExists(atPath: $0) })
-        pinHint.isHidden = !pinnedApps.isEmpty
-        pinnedTable.reloadData()
-        usedTable.reloadData()
-        foldersTable.reloadData()
-        layoutLeftColumn()
-    }
-
-    private func entries(for table: NSTableView) -> [AppEntry]? {
-        switch table {
-        case pinnedTable: return pinnedApps
-        case usedTable: return usedApps
-        default: return nil
-        }
-    }
-
-    // MARK: - Tables
-
-    func numberOfRows(in tableView: NSTableView) -> Int {
-        entries(for: tableView)?.count ?? folders.count
-    }
-
-    /// Icons are fetched **here**, per row AppKit actually asks for, and that is load-bearing:
-    /// 153 `icon(forFile:)` calls up front would be paid on the main thread between the click and
-    /// the menu appearing, which is exactly how a Start button comes to feel broken.
-    func tableView(
-        _ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int
-    ) -> NSView? {
-        let id = NSUserInterfaceItemIdentifier("start.cell")
-        let cell = tableView.makeView(withIdentifier: id, owner: self) as? StartCellView
-            ?? StartCellView(identifier: id)
-        if let apps = entries(for: tableView) {
-            guard row < apps.count else { return cell }
-            cell.configure(title: apps[row].name, path: apps[row].url.path, dimmed: false)
-        } else {
-            guard row < folders.count else { return cell }
-            cell.configure(
-                title: folders[row].name, path: folders[row].url.path,
-                dimmed: !folders[row].exists)
-        }
-        return cell
-    }
-
-    // MARK: - Drag to pin
-
-    /// Every app list is a drag source, so an app can be pinned from the most-used list or from
-    /// the flyout — and the payload is a plain file URL, which means **a `.app` dragged out of
-    /// Finder pins too**, with no second code path.
-    func tableView(
-        _ tableView: NSTableView, pasteboardWriterForRow row: Int
-    ) -> NSPasteboardWriting? {
-        guard let apps = entries(for: tableView), row < apps.count else { return nil }
-        return apps[row].url as NSURL
-    }
-
-    func tableView(
-        _ tableView: NSTableView, validateDrop info: NSDraggingInfo,
-        proposedRow row: Int, proposedDropOperation operation: NSTableView.DropOperation
-    ) -> NSDragOperation {
-        guard tableView === pinnedTable, droppedApps(info).count > 0 else { return [] }
-        // Always *between* rows: dropping "on" a row in a launcher would suggest the drop does
-        // something to that app.
-        tableView.setDropRow(row, dropOperation: .above)
-        return .copy
-    }
-
-    func tableView(
-        _ tableView: NSTableView, acceptDrop info: NSDraggingInfo,
-        row: Int, dropOperation: NSTableView.DropOperation
-    ) -> Bool {
-        let apps = droppedApps(info)
-        guard tableView === pinnedTable, !apps.isEmpty else { return false }
-        // Inserted in order, each after the last, so a multi-app drop keeps the order it was
-        // dragged in rather than reversing.
-        for (offset, url) in apps.enumerated() { pin(path: url.path, at: row + offset) }
-        return true
-    }
-
-    private func droppedApps(_ info: NSDraggingInfo) -> [URL] {
-        let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self]) as? [URL] ?? []
-        return urls.filter { $0.pathExtension == "app" }
     }
 
     // MARK: - Construction
@@ -732,8 +400,8 @@ final class StartMenu: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSM
         allAppsRow.frame = NSRect(
             x: pad, y: pad, width: StartLayout.leftWidth, height: StartLayout.footerHeight)
         // Hover opens it, exactly like XP; the click is for anyone who does not know that.
-        allAppsRow.onEnter = { [weak self] in self?.popUpAllApps() }
-        allAppsRow.onClick = { [weak self] in self?.popUpAllApps() }
+        allAppsRow.onEnter = { [weak self] in self?.showAllApps() }
+        allAppsRow.onClick = { [weak self] in self?.showAllApps() }
         content.addSubview(allAppsRow)
 
         let right = pad + StartLayout.leftWidth + pad
@@ -1018,6 +686,196 @@ final class StartMenu: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSM
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         return scroll
+    }
+}
+
+/// The action and table-delegate halves of `StartMenu`, as a same-file extension. Not a second
+/// class — these are the same object's members, and `private` access still holds because an
+/// extension in this file is file-private territory. The split exists only to keep the main
+/// declaration inside its readability budget.
+extension StartMenu {
+    // MARK: - Actions
+
+    @objc private func appActivated(_ note: Notification) {
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              let url = app.bundleURL, app.processIdentifier != ProcessInfo.processInfo.processIdentifier
+        else { return }
+        usage[url.standardizedFileURL.path, default: 0] += 1
+        UserDefaults.standard.set(usage, forKey: StartMenu.usageKey)
+    }
+
+    private func launch(_ url: URL) {
+        // Closed **first**: launching activates the other app, and a still-visible key panel would
+        // be left floating over it.
+        close()
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    @objc private func appClicked(_ sender: Any?) {
+        guard let table = sender as? NSTableView, let apps = entries(for: table) else { return }
+        let row = table.clickedRow
+        guard row >= 0, row < apps.count else { return }
+        launch(apps[row].url)
+    }
+
+    @objc private func folderClicked(_ sender: Any?) {
+        let row = foldersTable.clickedRow
+        guard row >= 0, row < folders.count else { return }
+        let folder = folders[row]
+        close()
+        guard folder.exists else {
+            log.notice("start folder missing: \(folder.url.path, privacy: .private)")
+            return
+        }
+        // **The whole of "reuse the existing Finder window".** Measured on macOS 26.5: opening a
+        // folder Finder already shows raises that window and creates nothing; opening one it does
+        // not show makes a window. Finder's own tab preference decides window-versus-tab, which is
+        // the user's setting to make and not ours to defeat.
+        NSWorkspace.shared.open(folder.url)
+    }
+
+    /// **I4's one sanctioned exception, and it is deliberate.** A file chooser that cannot come to
+    /// the front is unusable, so this activates MyTaskbar — the only place in the app that does.
+    /// It is safe where the invariant is aimed: I4 exists so that *clicking a taskbar button*
+    /// never steals focus from the window being raised. This is a modal chooser the user asked for
+    /// by name, and the panel that owns it is closed before it opens.
+    @objc private func addFolderClicked(_ sender: Any?) {
+        close()
+        let chooser = NSOpenPanel()
+        chooser.canChooseFiles = false
+        chooser.canChooseDirectories = true
+        chooser.allowsMultipleSelection = false
+        chooser.prompt = "Add to Start"
+        NSApp.activate()
+        chooser.begin { [weak self] response in
+            MainActor.assumeIsolated {
+                guard let self, response == .OK, let url = chooser.url else { return }
+                self.userAdded = folderPaths(adding: url.path, to: self.userAdded)
+                UserDefaults.standard.set(self.userAdded, forKey: StartMenu.foldersKey)
+                self.reloadLists()
+            }
+        }
+    }
+
+    private func pin(path: String, at index: Int) {
+        pinned = pinnedPaths(adding: path, at: index, to: pinned)
+        UserDefaults.standard.set(pinned, forKey: StartMenu.pinnedKey)
+        reloadLists()
+    }
+
+    private func unpin(path: String) {
+        pinned = pinnedPaths(removing: path, from: pinned)
+        UserDefaults.standard.set(pinned, forKey: StartMenu.pinnedKey)
+        reloadLists()
+    }
+
+    @objc private func pinClicked(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        pin(path: path, at: pinned.count)
+    }
+
+    @objc private func unpinClicked(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        unpin(path: path)
+    }
+
+    @objc private func removeFolderClicked(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        userAdded = folderPaths(removing: path, from: userAdded)
+        UserDefaults.standard.set(userAdded, forKey: StartMenu.foldersKey)
+        reloadLists()
+    }
+
+    // MARK: - State
+
+    private func reloadLists() {
+        pinnedApps = pinned.map(appEntry(path:))
+        usedApps = mostUsedPaths(
+            usage: usage, excluding: pinned, limit: StartLayout.mostUsedLimit
+        ).map(appEntry(path:))
+        folders = folderEntries(
+            defaults: defaultFolderURLs(), userAdded: userAdded,
+            exists: { FileManager.default.fileExists(atPath: $0) })
+        pinHint.isHidden = !pinnedApps.isEmpty
+        pinnedTable.reloadData()
+        usedTable.reloadData()
+        foldersTable.reloadData()
+        layoutLeftColumn()
+    }
+
+    private func entries(for table: NSTableView) -> [AppEntry]? {
+        switch table {
+        case pinnedTable: return pinnedApps
+        case usedTable: return usedApps
+        default: return nil
+        }
+    }
+
+    // MARK: - Tables
+
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        entries(for: tableView)?.count ?? folders.count
+    }
+
+    /// Icons are fetched **here**, per row AppKit actually asks for, and that is load-bearing:
+    /// 153 `icon(forFile:)` calls up front would be paid on the main thread between the click and
+    /// the menu appearing, which is exactly how a Start button comes to feel broken.
+    func tableView(
+        _ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int
+    ) -> NSView? {
+        let id = NSUserInterfaceItemIdentifier("start.cell")
+        let cell = tableView.makeView(withIdentifier: id, owner: self) as? StartCellView
+            ?? StartCellView(identifier: id)
+        if let apps = entries(for: tableView) {
+            guard row < apps.count else { return cell }
+            cell.configure(title: apps[row].name, path: apps[row].url.path, dimmed: false)
+        } else {
+            guard row < folders.count else { return cell }
+            cell.configure(
+                title: folders[row].name, path: folders[row].url.path,
+                dimmed: !folders[row].exists)
+        }
+        return cell
+    }
+
+    // MARK: - Drag to pin
+
+    /// Every app list is a drag source, so an app can be pinned from the most-used list or from
+    /// the flyout — and the payload is a plain file URL, which means **a `.app` dragged out of
+    /// Finder pins too**, with no second code path.
+    func tableView(
+        _ tableView: NSTableView, pasteboardWriterForRow row: Int
+    ) -> NSPasteboardWriting? {
+        guard let apps = entries(for: tableView), row < apps.count else { return nil }
+        return apps[row].url as NSURL
+    }
+
+    func tableView(
+        _ tableView: NSTableView, validateDrop info: NSDraggingInfo,
+        proposedRow row: Int, proposedDropOperation operation: NSTableView.DropOperation
+    ) -> NSDragOperation {
+        guard tableView === pinnedTable, droppedApps(info).count > 0 else { return [] }
+        // Always *between* rows: dropping "on" a row in a launcher would suggest the drop does
+        // something to that app.
+        tableView.setDropRow(row, dropOperation: .above)
+        return .copy
+    }
+
+    func tableView(
+        _ tableView: NSTableView, acceptDrop info: NSDraggingInfo,
+        row: Int, dropOperation: NSTableView.DropOperation
+    ) -> Bool {
+        let apps = droppedApps(info)
+        guard tableView === pinnedTable, !apps.isEmpty else { return false }
+        // Inserted in order, each after the last, so a multi-app drop keeps the order it was
+        // dragged in rather than reversing.
+        for (offset, url) in apps.enumerated() { pin(path: url.path, at: row + offset) }
+        return true
+    }
+
+    private func droppedApps(_ info: NSDraggingInfo) -> [URL] {
+        let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self]) as? [URL] ?? []
+        return urls.filter { $0.pathExtension == "app" }
     }
 }
 

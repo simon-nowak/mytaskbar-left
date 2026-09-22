@@ -8,15 +8,11 @@ enum WindowMenuAction: Equatable {
     case close
     case fullScreen
     case separator
-    case hideApp
-    case quitApp
     case restartTaskbar
     case quitTaskbar
 
-    /// **The three window actions name the window; the two app actions name the app.** User
-    /// request, and the split in the labels is the split in what the actions do: `Minimize Finder`
-    /// with three Finder windows open reads as "minimize the app", which is not what the row does —
-    /// it minimizes the one window that was right-clicked.
+    /// Window actions name the specific window. This matches the taskbar's per-window behavior:
+    /// `Minimize Finder` would imply all Finder windows are affected, but only this one is.
     ///
     /// **Recomputed every time a menu opens, and deliberately not cached.** Titles change under us:
     /// iTerm2's window title carries an animating spinner and rewrites itself about once a second
@@ -35,9 +31,6 @@ enum WindowMenuAction: Equatable {
         // it says which window the toggle applies to, not which way it will go.
         case .fullScreen: return "Full Screen\(quotedWindow(windowTitle, appName))"
         case .separator: return ""
-        case .hideApp: return "Hide \(appName)"
-        // Quit, never Force Quit — §9 leaves the data-loss action out deliberately.
-        case .quitApp: return "Quit \(appName)"
         case .restartTaskbar: return "Restart MyTaskbar"
         case .quitTaskbar: return "Quit MyTaskbar"
         }
@@ -90,10 +83,9 @@ struct MenuCommand {
 /// `kind == nil` is empty bar space. `.grantAccess` and `.disabled` are right-clickable too
 /// and both carry `pid: 0`, so they take the same branch (finding 73); leaving that
 /// unspecified is the shape that produced findings 29 and 51 on the click path.
-/// finding 83: `Restart MyTaskbar` closes every menu; `Quit MyTaskbar` appears **only in menus
-/// that do not already contain a `Quit <other app>`.** A window menu ending in `Quit TextEdit`
-/// with `Quit MyTaskbar` three rows below is the adjacency hazard that got Force Quit cut, and
-/// Quit stays reachable from the always-present status item. The old "empty bar space only"
+/// finding 83: `Restart MyTaskbar` closes every menu; `Quit MyTaskbar` appears only in the
+/// non-window menu, and remains reachable from the always-present status item. The old
+/// "empty bar space only"
 /// placement was **unreachable**: measured `slot=133` at 24 items means the 3200 px bar is
 /// packed edge to edge, so there is no empty space to right-click.
 func contextMenuActions(
@@ -107,9 +99,9 @@ func contextMenuActions(
     // No leading separator here: with nothing above them these two are the whole menu, and a
     // separator in the first row draws as a stray blank line.
     guard let kind, case .window = kind else { return [.restartTaskbar, .quitTaskbar] }
-    // §3.2: an Electron window has no AX element at all. App-level only, rather than window
-    // items that would silently do nothing — the same degradation rule as the click path.
-    guard hasWindowElement else { return [.hideApp, .quitApp, .separator, .restartTaskbar] }
+    // §3.2: an Electron window has no AX element at all. Keep the taskbar recovery action,
+    // rather than offering window actions that would silently do nothing.
+    guard hasWindowElement else { return [.restartTaskbar] }
     var actions: [WindowMenuAction] = []
     // finding 80: gated on the *button*, exactly like Full Screen below. Measured on TextEdit's
     // `Open` panel: `axSet(kAXMinimized, true)` **returns success and the panel does not
@@ -124,9 +116,7 @@ func contextMenuActions(
     // Hidden, not disabled, when the app exposes no fullscreen button: a documented
     // attribute check standing in for the state read the SDK does not offer.
     if hasFullScreenButton { actions.append(.fullScreen) }
-    // A window that exposes *no* buttons contributes no rows, and then the leading separator
-    // would draw as a stray blank first line — same reason the non-window branch has none.
-    // Gating Close is what made this reachable: before it, `.close` was always present.
-    let appBlock: [WindowMenuAction] = [.hideApp, .quitApp, .separator, .restartTaskbar]
-    return actions.isEmpty ? appBlock : actions + [.separator] + appBlock
+    // No window controls means only the taskbar recovery action remains. Otherwise separate
+    // the per-window commands from Restart MyTaskbar.
+    return actions.isEmpty ? [.restartTaskbar] : actions + [.separator, .restartTaskbar]
 }

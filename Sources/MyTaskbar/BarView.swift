@@ -64,9 +64,9 @@ enum BarLayout {
         NSRect(x: padding + CGFloat(index) * slot, y: 0, width: slot, height: barHeight)
     }
 
-    static func itemIndex(atX x: CGFloat, slot: CGFloat, count: Int) -> Int? {
-        guard slot > 0, x >= padding else { return nil }
-        let index = Int((x - padding) / slot)
+    static func itemIndex(atX position: CGFloat, slot: CGFloat, count: Int) -> Int? {
+        guard slot > 0, position >= padding else { return nil }
+        let index = Int((position - padding) / slot)
         return index < count ? index : nil
     }
 }
@@ -162,8 +162,8 @@ struct BarDropTarget: Equatable {
 ///
 /// Nil for empty bar space and for §5's grant item / §4's disabled item — neither is an app, so
 /// neither can be dropped on.
-func dropTarget(atX x: CGFloat, items: [BarItem], slot: CGFloat) -> BarDropTarget? {
-    guard let index = BarLayout.itemIndex(atX: x, slot: slot, count: items.count),
+func dropTarget(atX position: CGFloat, items: [BarItem], slot: CGFloat) -> BarDropTarget? {
+    guard let index = BarLayout.itemIndex(atX: position, slot: slot, count: items.count),
           case .window(_) = items[index].kind
     else { return nil }
     let pid = items[index].pid
@@ -171,7 +171,7 @@ func dropTarget(atX x: CGFloat, items: [BarItem], slot: CGFloat) -> BarDropTarge
     while first > 0, items[first - 1].pid == pid { first -= 1 }
     while last + 1 < items.count, items[last + 1].pid == pid { last += 1 }
     let middle = BarLayout.padding + CGFloat(first + last + 1) / 2 * slot
-    return BarDropTarget(pid: pid, after: x > middle)
+    return BarDropTarget(pid: pid, after: position > middle)
 }
 
 /// M4 (§11b): the press-versus-drag decision, as a value with no AppKit in it.
@@ -267,6 +267,8 @@ final class BarView: NSView {
     /// M4: one closure for the whole press-drag-release, replacing the old `onClick`. The gesture
     /// decides which of §11b's outcomes it was; the controller carries it out.
     var onGesture: (@MainActor (BarGestureOutcome) -> Void)?
+    /// External file drops are routed to the window under the cursor.
+    var onFileDrop: (@MainActor (BarItem, [URL]) -> Bool)?
     /// §9. `nil` means empty bar space, which the controller turns into the Quit-MyTaskbar
     /// menu — the same branch as the two non-window items.
     var onMenu: (@MainActor (BarItem?) -> NSMenu?)?
@@ -305,6 +307,16 @@ final class BarView: NSView {
     /// The panel is opaque and this view fills it, so say so: otherwise AppKit widens every
     /// dirty rect into "redraw what is behind you too", which is the whole point of §6.10.
     override var isOpaque: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        registerForDraggedTypes([.fileURL])
+    }
 
     /// §3.3: the first click must register while MyTaskbar is inactive. The panel is
     /// `.nonactivatingPanel`, so without this the click is swallowed as an activation click
@@ -460,8 +472,8 @@ final class BarView: NSView {
         guard index != hoverIndex else { return }
         let left = hoverIndex
         hoverIndex = index
-        for i in [left, index].compactMap({ $0 }) {
-            setNeedsDisplay(BarLayout.itemFrame(i, slot: slot, barHeight: bounds.height))
+        for itemIndex in [left, index].compactMap({ $0 }) {
+            setNeedsDisplay(BarLayout.itemFrame(itemIndex, slot: slot, barHeight: bounds.height))
         }
     }
 
@@ -470,8 +482,41 @@ final class BarView: NSView {
         return BarLayout.itemIndex(atX: point.x, slot: slot, count: items.count)
     }
 
-    private func item(atX x: CGFloat) -> BarItem? {
-        BarLayout.itemIndex(atX: x, slot: slot, count: items.count).map { items[$0] }
+    private func item(atX position: CGFloat) -> BarItem? {
+        BarLayout.itemIndex(atX: position, slot: slot, count: items.count).map { items[$0] }
+    }
+
+    // MARK: - File drops
+
+    private func dropItem(_ sender: NSDraggingInfo) -> BarItem? {
+        let point = convert(sender.draggingLocation, from: nil)
+        guard bounds.contains(point), let item = item(atX: point.x),
+              case .window = item.kind else { return nil }
+        return item
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard dropItem(sender) != nil,
+              sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self],
+                                                        options: [.urlReadingFileURLsOnly: true])
+        else { return [] }
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        draggingEntered(sender)
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        dropItem(sender) != nil
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard let item = dropItem(sender),
+              let urls = sender.draggingPasteboard.readObjects(
+                forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]
+              ) as? [URL], !urls.isEmpty else { return false }
+        return onFileDrop?(item, urls) ?? false
     }
 
     /// finding 40's belt-and-braces partner: this is AppKit's own hook and it is the one

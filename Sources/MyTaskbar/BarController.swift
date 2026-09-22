@@ -146,6 +146,9 @@ final class BarController: NSObject {
                 // place that knows which bar the gesture came from — the outcome carries app
                 // identities, and the model's per-display order is not derivable from those.
                 panel.bar.onGesture = { [weak self] outcome in self?.handle(outcome, on: id) }
+                panel.bar.onFileDrop = { [weak self] item, urls in
+                    self?.handleFileDrop(item, urls: urls) ?? false
+                }
                 panel.bar.onMenu = { [weak self] item in self?.makeMenu(for: item) }
                 panel.start.onPress = { [weak self] in self?.toggleStart(on: id) }
                 panel.setShowsStart(id == main)
@@ -292,6 +295,35 @@ final class BarController: NSObject {
     /// sanitised value the reducer accepted and not the raw one.
     private func persistAppOrder() {
         UserDefaults.standard.set(coordinator.model.appOrder, forKey: Self.appOrderKey)
+    }
+
+    /// A file dropped on a window button first raises that exact window, then asks the owning
+    /// application to open the dropped files. This mirrors the XP taskbar's drag-to-activate flow.
+    private func handleFileDrop(_ item: BarItem, urls: [URL]) -> Bool {
+        guard case .window(let wid) = item.kind,
+              let app = NSRunningApplication(processIdentifier: item.pid),
+              let appURL = app.bundleURL else { return false }
+        closeStartMenu()
+        raiseForDrop(wid: wid, pid: item.pid, modelSaysMinimized: item.isMinimized)
+        NSWorkspace.shared.open(
+            urls, withApplicationAt: appURL,
+            configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil
+        )
+        return true
+    }
+
+    /// Unlike a click, a drop must never minimize the window it lands on.
+    private func raiseForDrop(wid: WindowNumber, pid: pid_t, modelSaysMinimized: Bool) {
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return }
+        let appElement = AXUIElementCreateApplication(pid)
+        let target = axWindow(wid: wid, of: appElement)
+        let minimized = target.flatMap { axBool($0, kAXMinimizedAttribute) } ?? modelSaysMinimized
+        if app.isHidden { app.unhide() }
+        if let target {
+            if minimized { report(axSet(target, kAXMinimizedAttribute, kCFBooleanFalse), "drop restore") }
+            report(axPerform(target, kAXRaiseAction), "drop raise")
+        }
+        app.activate()
     }
 
     private func handleClick(_ item: BarItem) {
@@ -498,25 +530,6 @@ final class BarController: NSObject {
         // The app can have quit while the menu was open (finding 74's app-level twin).
         guard let app = NSRunningApplication(processIdentifier: command.pid) else { return }
 
-        switch command.action {
-        case .hideApp:
-            // finding 81: **the result is not a failure signal and is deliberately unread.**
-            // Measured: `hide()` returns `false` while the app does hide (`isHidden == true`
-            // a moment later), and `unhide()` does the same. Logging `false` as "refused" would
-            // cry wolf on every single Hide. Left ungated for the same reason — there is no
-            // reliable predicate for "hide will work", and a Hide that no-ops is far more
-            // benign than the Minimize finding 80 gates.
-            app.hide()
-            return
-        case .quitApp:
-            // `terminate()`, **never** `forceTerminate()`: an unsaved document must get its
-            // save sheet, and Force Quit one pixel from Quit is a data-loss action.
-            if !app.terminate() { log.notice("menu quit pid \(command.pid) refused") }
-            return
-        default:
-            break
-        }
-
         // finding 74: right-click → menu opens → the window dies → the user picks Close. The
         // element is resolved *now*, and a missing one is a silent no-op rather than an error.
         guard let window = axWindow(wid: command.wid, of: AXUIElementCreateApplication(command.pid))
@@ -539,7 +552,7 @@ final class BarController: NSObject {
             press(kAXCloseButtonAttribute, of: window, label: "close")
         case .fullScreen:
             press(kAXFullScreenButtonAttribute, of: window, label: "fullscreen")
-        case .separator, .hideApp, .quitApp, .restartTaskbar, .quitTaskbar:
+        case .separator, .restartTaskbar, .quitTaskbar:
             break
         }
     }

@@ -24,13 +24,11 @@ final class BarMenuTests: XCTestCase {
         )
     }
 
-    /// The full window menu, in §9's order, with the separator where it separates the two
-    /// window actions from the two app-level ones.
+    /// Window-menu commands act on one window. App-wide Hide and Quit stay out of this menu.
     func testWindowMenuOrder() {
         XCTAssertEqual(
             actions(.window(7)),
-            [.minimize, .close, .fullScreen, .separator, .hideApp, .quitApp,
-             .separator, .restartTaskbar]
+            [.minimize, .close, .fullScreen, .separator, .restartTaskbar]
         )
     }
 
@@ -49,8 +47,7 @@ final class BarMenuTests: XCTestCase {
     func testFullScreenItemIsAbsentWithoutTheButton() {
         let without = actions(.window(7), fullScreen: false)
         XCTAssertFalse(without.contains(.fullScreen))
-        XCTAssertEqual(without,
-                       [.minimize, .close, .separator, .hideApp, .quitApp, .separator, .restartTaskbar])
+        XCTAssertEqual(without, [.minimize, .close, .separator, .restartTaskbar])
     }
 
     /// finding 80. Measured on TextEdit's `Open` panel, which has no minimize button and where
@@ -58,7 +55,7 @@ final class BarMenuTests: XCTestCase {
     /// go, or the menu offers an action that provably does nothing.
     func testMinimizeItemIsAbsentWithoutTheButton() {
         let panel = actions(.window(7), minimizeButton: false, fullScreen: false)
-        XCTAssertEqual(panel, [.close, .separator, .hideApp, .quitApp, .separator, .restartTaskbar])
+        XCTAssertEqual(panel, [.close, .separator, .restartTaskbar])
         XCTAssertFalse(panel.contains(.minimize))
         XCTAssertFalse(panel.contains(.restore))
     }
@@ -72,20 +69,18 @@ final class BarMenuTests: XCTestCase {
         XCTAssertEqual(actions(.window(7), minimized: false, minimizeButton: true).first, .minimize)
     }
 
-    /// §3.2's degradation rule: an Electron window has no AX element, so it gets app-level
-    /// items only. The assertion that matters is the *absence* — window items here would look
-    /// live and silently do nothing.
+    /// §3.2's degradation rule: an Electron window has no AX element, so it gets no window
+    /// commands that would silently do nothing. App-wide Hide and Quit are intentionally absent.
     func testWindowWithoutAXElementGetsAppLevelOnly() {
         let electron = actions(.window(7), element: false)
-        XCTAssertEqual(electron, [.hideApp, .quitApp, .separator, .restartTaskbar])
+        XCTAssertEqual(electron, [.restartTaskbar])
         for dead in [WindowMenuAction.minimize, .restore, .close, .fullScreen] {
             XCTAssertFalse(electron.contains(dead))
         }
     }
 
     /// finding 73: empty bar space *and* both single-item states — which are right-clickable
-    /// and both carry `pid: 0` — take one branch. `pid: 0` reaching an app-level action would
-    /// be a `hide()` on nothing at best. finding 83 puts both of our own items here, and only
+    /// and both carry `pid: 0` — take one branch. finding 83 puts both of our own items here, and only
     /// here, because this is the one branch with no `Quit <other app>` to sit next to.
     func testNonWindowMenusGetRestartAndQuitAndNothingElse() {
         for kind in [nil, grantAccessItem.kind, identityUnavailableItem.kind] {
@@ -155,11 +150,9 @@ final class BarMenuTests: XCTestCase {
         XCTAssertEqual(menu.items[1].keyEquivalent, "q")
     }
 
-    /// finding 83's rule, asserted as the invariant rather than menu by menu: **no menu ever
-    /// contains both `Quit <other app>` and `Quit MyTaskbar`.** That adjacency is what got Force
-    /// Quit cut, and it is the property that would quietly break if someone "unified" the
-    /// branches. Restart, by contrast, is in every menu.
-    func testQuitTaskbarNeverSitsNextToQuittingSomeoneElse() {
+    /// App-wide Hide and Quit are no longer part of a window menu. Restart remains available
+    /// in every context menu, and Quit MyTaskbar only appears in the non-window menu.
+    func testWindowMenusContainNoAppWideHideOrQuit() {
         let every: [[WindowMenuAction]] = [
             actions(nil),
             actions(grantAccessItem.kind),
@@ -170,10 +163,6 @@ final class BarMenuTests: XCTestCase {
             actions(.window(7), minimizeButton: false, closeButton: false, fullScreen: false),
         ]
         for menu in every {
-            XCTAssertFalse(
-                menu.contains(.quitApp) && menu.contains(.quitTaskbar),
-                "Quit <app> and Quit MyTaskbar in one menu: \(menu)"
-            )
             XCTAssertTrue(menu.contains(.restartTaskbar), "Restart missing from \(menu)")
             XCTAssertNotEqual(menu.first, .separator, "menu opens with a stray separator: \(menu)")
             // Our own items live in the trailing block, whichever of the two shapes it is.
@@ -185,14 +174,14 @@ final class BarMenuTests: XCTestCase {
 
     /// finding 80's sibling, approved after the same measurement: TextEdit's `Open` panel reports
     /// `closeBtn=absent(-25212)`, so an ungated `Close` there is an item that provably does
-    /// nothing. With no buttons at all the window contributes no rows — only the app-level block.
+    /// nothing. With no buttons at all, only Restart MyTaskbar remains.
     func testCloseItemIsAbsentWithoutTheButton() {
         XCTAssertFalse(actions(.window(7), closeButton: false).contains(.close))
         // No leading separator: writing this assertion is what surfaced that gating Close made
         // the "no window rows at all" shape reachable for the first time.
         XCTAssertEqual(
             actions(.window(7), minimizeButton: false, closeButton: false, fullScreen: false),
-            [.hideApp, .quitApp, .separator, .restartTaskbar]
+            [.restartTaskbar]
         )
     }
 
@@ -202,9 +191,8 @@ final class BarMenuTests: XCTestCase {
         action.title(appName: app, windowTitle: window)
     }
 
-    /// **The window actions name the window, the app actions name the app**, which is the split in
-    /// what the actions actually do: with three Finder windows open, `Minimize Finder` reads as
-    /// "minimize the app" while the row minimizes only the window that was right-clicked. Curly
+    /// **Window actions name the window**, because with three Finder windows open, `Minimize Finder`
+    /// reads as "minimize the app" while the row minimizes only the window that was right-clicked. Curly
     /// quotes are the macOS convention (Finder's `Compress “file”`); straight ones read as code.
     func testWindowActionsNameTheWindowAndAppActionsNameTheApp() {
         XCTAssertEqual(title(.minimize), "Minimize \u{201C}scratch.txt\u{201D}")
@@ -213,8 +201,6 @@ final class BarMenuTests: XCTestCase {
         // The *verb* stays static — the button route cannot report fullscreen state — but naming the
         // window is orthogonal to that and says which window the toggle applies to.
         XCTAssertEqual(title(.fullScreen), "Full Screen \u{201C}scratch.txt\u{201D}")
-        XCTAssertEqual(title(.hideApp), "Hide TextEdit")
-        XCTAssertEqual(title(.quitApp), "Quit TextEdit")
         XCTAssertEqual(title(.quitTaskbar), "Quit MyTaskbar")
         XCTAssertEqual(title(.restartTaskbar), "Restart MyTaskbar")
         XCTAssertEqual(title(.separator), "")
