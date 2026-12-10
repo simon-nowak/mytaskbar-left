@@ -15,14 +15,14 @@ final class BarLayoutTests: XCTestCase {
     }
 
     /// The whole basis of the dirty-rect rule: iTerm2's braille spinner rewrites a title at
-    /// ~1 Hz forever, and if width tracked the text every frame would reflow the 6400 px bar.
-    /// Slot width is a function of count and bar width and of nothing else.
-    func testSlotWidthIgnoresTitles() {
+    /// ~1 Hz forever, and if layout tracked the text every frame would reflow the whole column.
+    /// Slot height is a function of count and bar height and of nothing else.
+    func testSlotHeightIgnoresTitles() {
         let short = [item(1, "⠂"), item(2, "b")]
         let long = [item(1, "⠐ Building 12/40 — a very long window title indeed"), item(2, "b")]
         XCTAssertEqual(
-            BarLayout.slotWidth(count: short.count, barWidth: 6400),
-            BarLayout.slotWidth(count: long.count, barWidth: 6400)
+            BarLayout.slotHeight(count: short.count, barHeight: 1200),
+            BarLayout.slotHeight(count: long.count, barHeight: 1200)
         )
     }
 
@@ -46,11 +46,11 @@ final class BarLayoutTests: XCTestCase {
         new[0] = item(1, "zsh")
         new[2] = item(3, "mail", focused: true)
         XCTAssertEqual(changedBarItems(from: old, to: new), [0, 2])
-        // The bold label is drawn inside a fixed slot: the width is a function of the count and
-        // the bar width, and a focus change alters neither (finding F-F).
+        // The bold label is drawn inside a fixed slot: the height is a function of the count and
+        // the bar height, and a focus change alters neither (finding F-F).
         XCTAssertEqual(
-            BarLayout.slotWidth(count: old.count, barWidth: 6400),
-            BarLayout.slotWidth(count: new.count, barWidth: 6400)
+            BarLayout.slotHeight(count: old.count, barHeight: 1200),
+            BarLayout.slotHeight(count: new.count, barHeight: 1200)
         )
     }
 
@@ -172,8 +172,8 @@ final class BarLayoutTests: XCTestCase {
             .none)
         XCTAssertEqual(gesture.up(at: CGPoint(x: 40, y: 0), inBar: true), .click(grantAccessItem))
         // …and neither is a drop target, which is decided one layer earlier, by the hit-test.
-        XCTAssertNil(dropTarget(atX: 10, items: [identityUnavailableItem], slot: 100))
-        XCTAssertNil(dropTarget(atX: 10, items: [grantAccessItem], slot: 100))
+        XCTAssertNil(dropTarget(atY: 10, items: [identityUnavailableItem], slot: 100))
+        XCTAssertNil(dropTarget(atY: 10, items: [grantAccessItem], slot: 100))
     }
 
     /// A drag that never leaves the group it started on proposes nothing: §11b moves whole app
@@ -189,19 +189,19 @@ final class BarLayoutTests: XCTestCase {
 
     /// §11b drags **groups**, so the side a drop lands on flips at the middle of the whole group's
     /// span — not at the middle of whichever of its windows the cursor happens to be over. Three
-    /// windows of app 22 at a 100 pt slot span x 4…304, so the flip is at 154, and a cursor two
-    /// windows in is still on the group's left half.
+    /// windows of app 22 at a 100 pt slot span y 4…304, so the flip is at 154, and a cursor two
+    /// windows in is still on the group's upper half.
     func testTheDropSideFlipsAtTheMiddleOfTheWholeGroupsSpan() {
         let items = [item(1, "b1", pid: 22), item(2, "b2", pid: 22),
                      item(3, "b3", pid: 22), item(4, "a1", pid: 11)]
-        XCTAssertEqual(dropTarget(atX: 100, items: items, slot: 100),
+        XCTAssertEqual(dropTarget(atY: 100, items: items, slot: 100),
                        BarDropTarget(pid: 22, after: false))
-        XCTAssertEqual(dropTarget(atX: 150, items: items, slot: 100),
-                       BarDropTarget(pid: 22, after: false), "still the group's left half at x=150")
-        XCTAssertEqual(dropTarget(atX: 250, items: items, slot: 100),
+        XCTAssertEqual(dropTarget(atY: 150, items: items, slot: 100),
+                       BarDropTarget(pid: 22, after: false), "still the group's upper half at y=150")
+        XCTAssertEqual(dropTarget(atY: 250, items: items, slot: 100),
                        BarDropTarget(pid: 22, after: true))
-        XCTAssertEqual(dropTarget(atX: 310, items: items, slot: 100),
+        XCTAssertEqual(dropTarget(atY: 310, items: items, slot: 100),
                        BarDropTarget(pid: 11, after: false), "the one-window group next door")
-        XCTAssertNil(dropTarget(atX: 1000, items: items, slot: 100), "past the last item")
+        XCTAssertNil(dropTarget(atY: 1000, items: items, slot: 100), "past the last item")
     }
 }

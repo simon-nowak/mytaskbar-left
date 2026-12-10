@@ -101,20 +101,24 @@ final class WindowListTests: XCTestCase {
         XCTAssertEqual(fullscreenSpaceDisplays([0, 999_999]), [])
     }
 
-    /// §11d / I7's one coordinate-space conversion, against the real `NSScreen`. This repo's history
-    /// is bottom-left/top-left sign errors surviving review, so the two properties that make the
-    /// conversion safe are asserted rather than argued: each inset is a **non-negative distance up
-    /// from its display's bottom edge**, and the gap between them is exactly the bar's height. A
-    /// negative or flipped value here is the shape that would have a window shortened to the wrong
-    /// edge — or grown.
+    /// The bar is a column on the left edge, and I7 only ever shortens a window — it never moves
+    /// one — so no display reports a strip and the auto-resize pass has nothing to act on.
     @MainActor
-    func testTheBarStripIsTheBarsHeightAboveEachDisplaysBottomEdge() {
-        for (id, strip) in barStripInsets() {
-            XCTAssertGreaterThanOrEqual(strip.bottom, 0, "display \(id): the bar cannot sit below its display")
-            XCTAssertEqual(
-                strip.top - strip.bottom, Double(BarLayout.height), accuracy: 0.001,
-                "display \(id): the strip must be exactly the bar, in the same space as the bar"
-            )
+    func testALeftEdgeBarReportsNoStripsSoNoWindowIsEverResized() {
+        XCTAssertTrue(barStripInsets().isEmpty)
+    }
+
+    /// The column is a fixed width, starts no further in than a small Dock reservation, and spans
+    /// its display's visible height, on every real display.
+    @MainActor
+    func testTheBarIsAFixedWidthColumnOnTheLeftOfEachDisplay() {
+        for screen in NSScreen.screens {
+            let frame = BarPanel.frame(for: screen)
+            XCTAssertEqual(frame.width, BarLayout.width, accuracy: 0.001)
+            XCTAssertEqual(frame.height, screen.visibleFrame.height, accuracy: 0.001)
+            XCTAssertEqual(frame.minY, screen.visibleFrame.minY, accuracy: 0.001)
+            XCTAssertGreaterThanOrEqual(frame.minX, screen.frame.minX)
+            XCTAssertLessThan(frame.minX - screen.frame.minX, screen.frame.width / 4)
         }
     }
 

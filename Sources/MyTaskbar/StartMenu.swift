@@ -15,9 +15,9 @@ import os
 /// full list behind an `All Apps` row that flies out on hover (that part is XP's). The right
 /// column is folders throughout.
 enum StartLayout {
-    /// Dots only, no label — the button is 44 pt instead of the 76 a label needs, and every point
-    /// saved here is a point the bar gets back. The tooltip carries the word "Start".
-    static let buttonWidth: CGFloat = 44
+    /// The button is the first row of the column, as wide as the column. Dots only, no label;
+    /// the tooltip carries the word "Start".
+    static let buttonHeight: CGFloat = 30
     static let menuWidth: CGFloat = 500
     static let menuHeight: CGFloat = 420
     static let pad: CGFloat = 10
@@ -101,8 +101,8 @@ final class StartButtonView: NSView {
     }
 }
 
-/// The panel's content on a display that shows the button: Start on the left, bar on the right.
-/// On every other display the button is hidden and the bar gets the whole width, which is why
+/// The panel's content on a display that shows the button: Start on top, bar below it.
+/// On every other display the button is hidden and the bar gets the whole height, which is why
 /// `showsStart` is a property rather than two different panel types.
 @MainActor
 final class BarContentView: NSView {
@@ -129,22 +129,24 @@ final class BarContentView: NSView {
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("not used") }
 
-    /// The panel resizes its content view directly — a display's width changes on every
+    /// The panel resizes its content view directly — a display's height changes on every
     /// resolution change — and manual layout gets no automatic pass out of that. Without this the
-    /// bar keeps the old width and draws its last item into empty space.
+    /// bar keeps the old height and draws its last item into empty space.
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         layout()
     }
 
     override func layout() {
-        let width = showsStart ? StartLayout.buttonWidth : 0
+        // This container is not flipped, so the button sits at the top by taking the highest y.
+        let buttonHeight = showsStart ? StartLayout.buttonHeight : 0
         start.isHidden = !showsStart
-        start.frame = NSRect(x: 0, y: 0, width: width, height: bounds.height)
+        start.frame = NSRect(
+            x: 0, y: bounds.height - buttonHeight, width: bounds.width, height: buttonHeight)
         // The bar's own origin stays 0 in its own coordinates — that is the entire point of the
-        // container. `BarView.update` already forces a full redraw when its width changes.
+        // container. `BarView.update` already forces a full redraw when its height changes.
         bar.frame = NSRect(
-            x: width, y: 0, width: max(0, bounds.width - width), height: bounds.height)
+            x: 0, y: 0, width: bounds.width, height: max(0, bounds.height - buttonHeight))
     }
 }
 
@@ -288,9 +290,9 @@ final class StartMenu: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSM
 
     // MARK: - Presentation
 
-    /// `anchor` is the Start button in screen coordinates; the menu sits directly above its left
-    /// edge, clamped into the visible frame. Computed from the anchor rather than from an assumed
-    /// origin because a display's coordinates are routinely negative.
+    /// `anchor` is the Start button in screen coordinates; the menu opens to its right with its
+    /// top edge level with the button's, clamped into the visible frame. Computed from the anchor
+    /// rather than from an assumed origin because a display's coordinates are routinely negative.
     func toggle(anchor: NSRect, on screen: NSScreen) {
         isOpen ? close() : open(anchor: anchor, on: screen)
     }
@@ -298,8 +300,8 @@ final class StartMenu: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSM
     func open(anchor: NSRect, on screen: NSScreen) {
         reloadLists()
         let visible = screen.visibleFrame
-        let originX = min(max(visible.minX, anchor.minX), visible.maxX - StartLayout.menuWidth)
-        let originY = min(anchor.maxY, visible.maxY - StartLayout.menuHeight)
+        let originX = min(max(visible.minX, anchor.maxX), visible.maxX - StartLayout.menuWidth)
+        let originY = min(anchor.maxY - StartLayout.menuHeight, visible.maxY - StartLayout.menuHeight)
         panel.setFrameOrigin(NSPoint(x: originX, y: max(visible.minY, originY)))
         panel.makeKeyAndOrderFront(nil)
         installClickMonitor()

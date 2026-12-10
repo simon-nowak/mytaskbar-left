@@ -1,3 +1,17 @@
+# MyTaskbar (left-column fork)
+
+> **This is a fork of [MyTaskbar by David Bauer](https://gitlab.com/Dave3991/mytaskbar)**, who wrote
+> the app and the design described below. The fork changes one thing: the bar is a **240 pt wide
+> column on the left edge** of each display, one row per window and stacked top to bottom, instead
+> of a strip along the bottom. The Start button is the first row, and its menu opens to the right.
+>
+> Differences from upstream: the left-edge placement and vertical layout, and the auto-resize pass
+> is switched off (it only ever shortens a window, and a left column would also need to move it),
+> so maximized windows sit under the column and are never touched. Everything else, including the
+> licence, is upstream's. The text below describes upstream and still says "bottom" in places.
+
+---
+
 # MyTaskbar
 
 A Windows-style taskbar for macOS. One button per **window**, on **every** display.

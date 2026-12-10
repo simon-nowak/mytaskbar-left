@@ -206,7 +206,7 @@ final class BarController: NSObject {
 
     /// One dispatcher for everything a press on the bar can turn out to be. `BarDragGesture` has
     /// already decided which; this only carries it out.
-    /// §12: the menu hangs off the left `buttonWidth` of that display's bar panel, in screen
+    /// §12: the menu opens beside the top `buttonHeight` of that display's bar panel, in screen
     /// coordinates. Taken from the panel's own frame rather than from the screen's, so it is the
     /// same rectangle the button was drawn into however the bar was placed.
     private func toggleStart(on display: DisplayNumber) {
@@ -215,8 +215,8 @@ final class BarController: NSObject {
         else { return }
         startMenu.toggle(
             anchor: NSRect(
-                x: panel.frame.minX, y: panel.frame.minY,
-                width: StartLayout.buttonWidth, height: panel.frame.height),
+                x: panel.frame.minX, y: panel.frame.maxY - StartLayout.buttonHeight,
+                width: panel.frame.width, height: StartLayout.buttonHeight),
             on: screen)
     }
 

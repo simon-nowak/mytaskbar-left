@@ -33,38 +33,40 @@ struct BarItem: Equatable {
     ///
     /// Hover is deliberately *not* here — see `BarView.hoverIndex`.
     let isFocused: Bool
-    /// Draws the group divider on this item's **own** left edge — inside its own rect, so
+    /// Draws the group divider on this item's **own** top edge — inside its own rect, so
     /// invalidating the item repaints the divider with it.
     let startsGroup: Bool
 }
 
 /// Pure geometry, free of AppKit state so it can be reasoned about (and asserted) directly.
 enum BarLayout {
-    static let height: CGFloat = 30
+    /// The bar is a column on the left edge: fixed width, one row per window, first row on top.
+    /// Wide enough to read a title, narrow enough not to eat the screen; longer titles truncate.
+    static let width: CGFloat = 240
     static let padding: CGFloat = 4
-    static let maxItemWidth: CGFloat = 180
-    /// Icon-only floor.
-    /// ponytail: past this the bar clips rather than scrolling or merging groups. 33 windows
-    /// spread over three displays never reaches it here; add merging when one display does.
-    static let minItemWidth: CGFloat = 28
+    static let maxItemHeight: CGFloat = 28
+    /// Smallest row that still fits a 16 pt icon.
+    /// ponytail: past this the column clips rather than scrolling or merging groups.
+    static let minItemHeight: CGFloat = 20
 
-    /// **Load-bearing for §6.10, not a style choice.** The slot width is a function of the
-    /// item *count* and the bar width and of nothing else — in particular not of the titles.
+    /// **Load-bearing for §6.10, not a style choice.** The row height is a function of the
+    /// item *count* and the column height and of nothing else — in particular not of the titles.
     /// iTerm2's window title carries an animating braille spinner and fires
-    /// `kAXTitleChanged` at ~1 Hz permanently; if width tracked the text, every spinner
-    /// frame would reflow and repaint the whole 6400 px bar. A count change is a real change
+    /// `kAXTitleChanged` at ~1 Hz permanently; if layout tracked the text, every spinner
+    /// frame would reflow and repaint the whole column. A count change is a real change
     /// and is allowed to reflow.
-    static func slotWidth(count: Int, barWidth: CGFloat) -> CGFloat {
+    static func slotHeight(count: Int, barHeight: CGFloat) -> CGFloat {
         guard count > 0 else { return 0 }
-        let available = max(0, barWidth - 2 * padding)
-        return min(maxItemWidth, max(minItemWidth, (available / CGFloat(count)).rounded(.down)))
+        let available = max(0, barHeight - 2 * padding)
+        return min(maxItemHeight, max(minItemHeight, (available / CGFloat(count)).rounded(.down)))
     }
 
-    static func itemFrame(_ index: Int, slot: CGFloat, barHeight: CGFloat) -> NSRect {
-        NSRect(x: padding + CGFloat(index) * slot, y: 0, width: slot, height: barHeight)
+    /// The view is flipped, so y grows downward and index 0 is the top row.
+    static func itemFrame(_ index: Int, slot: CGFloat, barWidth: CGFloat) -> NSRect {
+        NSRect(x: 0, y: padding + CGFloat(index) * slot, width: barWidth, height: slot)
     }
 
-    static func itemIndex(atX position: CGFloat, slot: CGFloat, count: Int) -> Int? {
+    static func itemIndex(atY position: CGFloat, slot: CGFloat, count: Int) -> Int? {
         guard slot > 0, position >= padding else { return nil }
         let index = Int((position - padding) / slot)
         return index < count ? index : nil
@@ -152,7 +154,7 @@ struct BarDropTarget: Equatable {
     let after: Bool
 }
 
-/// M4 (§11b): the app group under `x`, and which side of it a drop would land on.
+/// M4 (§11b): the app group under `y`, and which side of it a drop would land on.
 ///
 /// A free function, and pure, for the reason `changedBarItems` is one: it is the drag's only piece
 /// of arithmetic, and driving the `NSView` it is called from needs a synthesised `NSEvent` in a real
@@ -162,8 +164,8 @@ struct BarDropTarget: Equatable {
 ///
 /// Nil for empty bar space and for §5's grant item / §4's disabled item — neither is an app, so
 /// neither can be dropped on.
-func dropTarget(atX position: CGFloat, items: [BarItem], slot: CGFloat) -> BarDropTarget? {
-    guard let index = BarLayout.itemIndex(atX: position, slot: slot, count: items.count),
+func dropTarget(atY position: CGFloat, items: [BarItem], slot: CGFloat) -> BarDropTarget? {
+    guard let index = BarLayout.itemIndex(atY: position, slot: slot, count: items.count),
           case .window(_) = items[index].kind
     else { return nil }
     let pid = items[index].pid
@@ -197,7 +199,7 @@ struct BarDragGesture {
         dragging = false
     }
 
-    /// `target` is what `dropTarget(atX:items:slot:)` answers for the cursor now, or nil for empty bar
+    /// `target` is what `dropTarget(atY:items:slot:)` answers for the cursor now, or nil for empty bar
     /// space, for a non-app item, **and for a cursor that has left the bar** — §11b puts cross-display
     /// drags out of scope, so a drag that wanders off the source panel has nothing to land on until it
     /// comes back.
@@ -275,12 +277,12 @@ final class BarView: NSView {
 
     private var items: [BarItem] = []
     private var slot: CGFloat = 0
-    /// finding 68: the bar width `slot` was computed against. Not redundant with `slot` —
-    /// with few items the slot is clamped to `maxItemWidth`, so a bar growing 1920→2560 px
-    /// keeps the same slot *and* count, and several hundred px of newly exposed bar would
+    /// finding 68: the bar height `slot` was computed against. Not redundant with `slot` —
+    /// with few items the slot is clamped to `maxItemHeight`, so a display growing taller
+    /// keeps the same slot *and* count, and the newly exposed part of the column would
     /// never be painted. AppKit's own resize invalidation probably hides that, which is
     /// exactly why not to lean on it: `update` claims to be self-sufficient.
-    private var slotBarWidth: CGFloat = 0
+    private var slotBarHeight: CGFloat = 0
     /// M3 (§11a): hover is **view state, and that is why it is not on `BarItem`.**
     /// `changedBarItems` answers one question — "which items did this *model update* change" —
     /// and the cursor is not a model input. Folding it into `BarItem` would mean every refresh
@@ -294,8 +296,8 @@ final class BarView: NSView {
     private var gesture = BarDragGesture()
     private let font = NSFont.systemFont(ofSize: 11)
     /// §11a constraint 2: bold must not change layout, and it structurally cannot —
-    /// `BarLayout.slotWidth` takes a count and a bar width and no items at all, so there is no
-    /// path from a glyph width to a frame. Pinned by `testSlotWidthIgnoresTitles`.
+    /// `BarLayout.slotHeight` takes a count and a bar height and no items at all, so there is no
+    /// path from a glyph width to a frame. Pinned by `testSlotHeightIgnoresTitles`.
     private let boldFont = NSFont.boldSystemFont(ofSize: 11)
     private let truncating: NSParagraphStyle = {
         let style = NSMutableParagraphStyle()
@@ -307,6 +309,9 @@ final class BarView: NSView {
     /// The panel is opaque and this view fills it, so say so: otherwise AppKit widens every
     /// dirty rect into "redraw what is behind you too", which is the whole point of §6.10.
     override var isOpaque: Bool { true }
+
+    /// Top-left origin, so row 0 is the top of the column and the layout reads in screen order.
+    override var isFlipped: Bool { true }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -328,23 +333,23 @@ final class BarView: NSView {
     /// §6.10 in one function. Only the items whose appearance changed are invalidated;
     /// the full bounds are invalidated only when the geometry genuinely moved.
     func update(_ new: [BarItem]) {
-        let newSlot = BarLayout.slotWidth(count: new.count, barWidth: bounds.width)
+        let newSlot = BarLayout.slotHeight(count: new.count, barHeight: bounds.height)
         let sameGeometry =
-            newSlot == slot && new.count == items.count && bounds.width == slotBarWidth
+            newSlot == slot && new.count == items.count && bounds.height == slotBarHeight
         let changed = changedBarItems(from: items, to: new)
         items = new
         slot = newSlot
-        slotBarWidth = bounds.width
+        slotBarHeight = bounds.height
 
         guard sameGeometry else {
-            log.debug("invalidate FULL barw=\(Int(self.bounds.width)) items=\(new.count)")
+            log.debug("invalidate FULL barh=\(Int(self.bounds.height)) items=\(new.count)")
             setNeedsDisplay(bounds)
             return
         }
         for index in changed {
-            let rect = BarLayout.itemFrame(index, slot: slot, barHeight: bounds.height)
+            let rect = BarLayout.itemFrame(index, slot: slot, barWidth: bounds.width)
             log.debug(
-                "invalidate item=\(index) x=\(Int(rect.minX)) w=\(Int(rect.width)) barw=\(Int(self.bounds.width))"
+                "invalidate item=\(index) y=\(Int(rect.minY)) h=\(Int(rect.height)) barh=\(Int(self.bounds.height))"
             )
             setNeedsDisplay(rect)
         }
@@ -356,34 +361,31 @@ final class BarView: NSView {
 
         var drawn = 0
         for index in items.indices {
-            let frame = BarLayout.itemFrame(index, slot: slot, barHeight: bounds.height)
+            let frame = BarLayout.itemFrame(index, slot: slot, barWidth: bounds.width)
             guard frame.intersects(dirtyRect) else { continue }
             draw(items[index], in: frame, hovered: index == hoverIndex)
             drawn += 1
         }
         // Reading this log: AppKit **coalesces several `setNeedsDisplay(rect:)` calls into
         // their union** before it calls `draw`, so two separated items changing in the same
-        // cycle legitimately report `items=2` and a wide `w=`. That is correct behaviour, not
-        // a dirty-rect violation — do not "fix" it. What would be a violation is `w=` tracking
+        // cycle legitimately report `items=2` and a tall `h=`. That is correct behaviour, not
+        // a dirty-rect violation — do not "fix" it. What would be a violation is `h=` tracking
         // the whole bar when only one item changed.
         log.debug(
-            "draw x=\(Int(dirtyRect.minX)) w=\(Int(dirtyRect.width)) barw=\(Int(self.bounds.width)) items=\(drawn)"
+            "draw y=\(Int(dirtyRect.minY)) h=\(Int(dirtyRect.height)) barh=\(Int(self.bounds.height)) items=\(drawn)"
         )
     }
 
     private func draw(_ item: BarItem, in frame: NSRect, hovered: Bool) {
-        let chip = frame.insetBy(dx: 1, dy: 3)
-        // XP's spacing: **one gap width everywhere, and the group divider lives inside it.** The
-        // 1 pt inset leaves exactly 2 pt between two chips, and `frame.minX` is the middle of that
-        // gap — the previous chip ends 1 pt before it, this one starts 1 pt after — so the hairline
-        // needs no room reserved for it. It used to get 3 pt of its own, which made every app
-        // boundary a 6 pt trench and spent that width on nothing. The boundary is still marked, by
-        // the divider rather than by the trench.
-        if item.startsGroup, frame.minX > BarLayout.padding {
+        let chip = frame.insetBy(dx: 4, dy: 2)
+        // **One gap height everywhere, and the group divider lives inside it.** The 2 pt inset
+        // leaves exactly 4 pt between two chips, and `frame.minY` is the middle of that gap, so
+        // the hairline needs no room reserved for it.
+        if item.startsGroup, frame.minY > BarLayout.padding {
             NSColor.separatorColor.setFill()
-            NSRect(x: frame.minX, y: 6, width: 1, height: frame.height - 12).fill()
+            NSRect(x: 10, y: frame.minY, width: frame.width - 20, height: 1).fill()
         }
-        guard chip.width > 4 else { return }
+        guard chip.width > 4, chip.height > 4 else { return }
 
         let dimmed = item.isMinimized || item.isHidden || item.kind == .disabled
         // §11a's four states. **Semantic colours only, and never an alpha applied to one** — both
@@ -473,24 +475,24 @@ final class BarView: NSView {
         let left = hoverIndex
         hoverIndex = index
         for itemIndex in [left, index].compactMap({ $0 }) {
-            setNeedsDisplay(BarLayout.itemFrame(itemIndex, slot: slot, barHeight: bounds.height))
+            setNeedsDisplay(BarLayout.itemFrame(itemIndex, slot: slot, barWidth: bounds.width))
         }
     }
 
     private func itemIndex(at event: NSEvent) -> Int? {
         let point = convert(event.locationInWindow, from: nil)
-        return BarLayout.itemIndex(atX: point.x, slot: slot, count: items.count)
+        return BarLayout.itemIndex(atY: point.y, slot: slot, count: items.count)
     }
 
-    private func item(atX position: CGFloat) -> BarItem? {
-        BarLayout.itemIndex(atX: position, slot: slot, count: items.count).map { items[$0] }
+    private func item(atY position: CGFloat) -> BarItem? {
+        BarLayout.itemIndex(atY: position, slot: slot, count: items.count).map { items[$0] }
     }
 
     // MARK: - File drops
 
     private func dropItem(_ sender: NSDraggingInfo) -> BarItem? {
         let point = convert(sender.draggingLocation, from: nil)
-        guard bounds.contains(point), let item = item(atX: point.x),
+        guard bounds.contains(point), let item = item(atY: point.y),
               case .window = item.kind else { return nil }
         return item
     }
@@ -537,14 +539,14 @@ final class BarView: NSView {
     // `.nonactivatingPanel`, and **nothing on this path activates anything**. `BarController`'s
     // reorder branch calls no `activate()`, which is the difference from `handleClick`. The panel
     // also sets `isMovableByWindowBackground = false` and this view returns
-    // `mouseDownCanMoveWindow = false`, without which a horizontal drag would drag the *bar*.
+    // `mouseDownCanMoveWindow = false`, without which a drag would drag the *bar*.
     //
     // M3's note about acting on mouse-down no longer applies: this now has something to cancel into,
     // which is exactly what §11b's threshold asks for. See `BarDragGesture.up`.
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        gesture.down(at: point, item: item(atX: point.x))
+        gesture.down(at: point, item: item(atY: point.y))
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -552,7 +554,7 @@ final class BarView: NSView {
         // Off the bar means no target at all — §11b's cross-display rule, applied at the one place
         // that could otherwise reorder from a cursor sitting over another display.
         let target = bounds.contains(point)
-            ? dropTarget(atX: point.x, items: items, slot: slot)
+            ? dropTarget(atY: point.y, items: items, slot: slot)
             : nil
         deliver(gesture.dragged(to: point, target: target))
     }

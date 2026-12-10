@@ -90,50 +90,27 @@ final class BarPanel: NSPanel {
         ignoresMouseEvents = hidden
     }
 
-    /// finding 17. Bottom of `visibleFrame`, snapping through to `frame.minY` when the gap is
-    /// under ~10 pt. A Dock that is visible and reserving space leaves a much larger gap and
-    /// is respected.
+    /// A left-edge column: `BarLayout.width` wide and the full height of `visibleFrame`, so it
+    /// stays below the menu bar and above a visible bottom Dock.
     ///
-    /// **Measured on macOS 26.5, and it corrects finding 17 and finding 69 both** — with Dock
-    /// auto-hide on, `visibleFrame.minY - frame.minY` is **0.0**, on all three displays.
-    /// There is no reveal-zone inset, so the snap is arithmetically a no-op here and nothing
-    /// about hot zones motivates it. Keep it anyway: it costs one comparison and it is the
-    /// only thing standing between a Dock configuration that *does* reserve a few points and
-    /// a sliver of exposed desktop under the bar, which reads as a rendering bug. Cosmetic
-    /// insurance, not a hot-zone workaround.
+    /// The left edge snaps through to `frame.minX` when the gap is under ~10 pt, so a Dock
+    /// configuration that reserves a few points never leaves a sliver of desktop beside the
+    /// bar. A visible Dock on the left leaves a much larger gap and is respected.
     ///
     /// `visibleFrame` tracks *reserved* space, so the transient reveal of an already-hidden
-    /// Dock changes nothing and needs no handling — keep this sentence, or the next reader
-    /// builds something.
+    /// Dock changes nothing and needs no handling.
     static func frame(for screen: NSScreen) -> NSRect {
         let visible = screen.visibleFrame
         let full = screen.frame
-        let y = visible.minY - full.minY < 10 ? full.minY : visible.minY
-        return NSRect(x: visible.minX, y: y, width: visible.width, height: BarLayout.height)
+        let x = visible.minX - full.minX < 10 ? full.minX : visible.minX
+        return NSRect(x: x, y: visible.minY, width: BarLayout.width, height: visible.height)
     }
 }
 
-/// §11d / I7: where the bar's own edges are, for the one thing that needs to know — the
-/// auto-resize pass, which decides whether a window is full-height and how short to make it.
-///
-/// **Distances up from the display's bottom edge, never a rectangle, and that is the whole
-/// design.** `NSScreen` is bottom-left and `kCGWindowBounds` is top-left (§3.2), and handing a
-/// rectangle across that boundary is the sign error that survived three review rounds. A
-/// *distance* has no origin to get wrong: both numbers here are the difference of two values from
-/// the same bottom-left space, and the caller subtracts them from a top-left `maxY`. Same trick as
-/// `barDisplayID` handing over an id rather than a frame.
-///
-/// Lives next to `frame(for:)` deliberately: these two must agree about where the bar is, and
-/// they cannot drift while they are three lines apart.
+/// §11d / I7: the auto-resize pass shortens a full-height window that overlaps a *bottom* bar, and
+/// it only ever changes a window's height, never its position. A column on the left edge would
+/// need the window's origin moved as well, which I7 deliberately rules out, so no display reports
+/// a strip and the pass finds nothing to do. Maximized windows therefore sit under the column;
+/// they are never touched.
 @MainActor
-func barStripInsets() -> [DisplayNumber: BarStrip] {
-    var strips: [DisplayNumber: BarStrip] = [:]
-    for screen in NSScreen.screens {
-        guard let id = screen.barDisplayID else { continue }
-        let bar = BarPanel.frame(for: screen)
-        strips[id] = BarStrip(
-            bottom: bar.minY - screen.frame.minY, top: bar.maxY - screen.frame.minY
-        )
-    }
-    return strips
-}
+func barStripInsets() -> [DisplayNumber: BarStrip] { [:] }
