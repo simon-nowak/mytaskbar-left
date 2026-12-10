@@ -10,6 +10,8 @@
 > so maximized windows sit under the column and are never touched. Everything else, including the
 > licence, is upstream's. The text below describes upstream and still says "bottom" in places.
 
+![The left-edge column: Start button on top, one row per window](docs/left-column.png)
+
 ---
 
 # MyTaskbar
