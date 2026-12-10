@@ -1,14 +1,30 @@
 # MyTaskbar (left-column fork)
 
 > **This is a fork of [MyTaskbar by David Bauer](https://gitlab.com/Dave3991/mytaskbar)**, who wrote
-> the app and the design described below. The fork changes one thing: the bar is a **240 pt wide
-> column on the left edge** of each display, one row per window and stacked top to bottom, instead
-> of a strip along the bottom. The Start button is the first row, and its menu opens to the right.
+> the app and the design described below. The fork changes where the bar goes: a **240 pt wide
+> column on the left edge** of each display, one row per window and stacked top to bottom, instead of
+> a strip along the bottom. The Start button is the first row, and its menu opens to the right.
 >
-> Differences from upstream: the left-edge placement and vertical layout, and the auto-resize pass
-> is switched off (it only ever shortens a window, and a left column would also need to move it),
-> so maximized windows sit under the column and are never touched. Everything else, including the
-> licence, is upstream's. The text below describes upstream and still says "bottom" in places.
+> **Differences from upstream**
+>
+> - The left-edge placement and vertical layout (`BarLayout`, `BarView`, `BarPanel`, the Start
+>   button and its menu).
+> - **Windows are moved clear of the column instead of shortened above a bottom bar.** A window
+>   that ends up against the display's left edge — a double-click zoom, a drag to the edge, a
+>   left-half tile — has its left edge moved to the column's right edge, keeping its top, height and
+>   right edge. A narrower window is shifted right without being narrowed. Windows you placed
+>   yourself, even partly under the column, are left alone. To restore the old size, drag a window's
+>   edge. This writes a window's *position* as
+>   well as its size, which upstream's invariant I7 ruled out, so `setWindowSize` became
+>   `setWindowFrame`. The gates and the one-write-per-geometry ledger around it are upstream's.
+> - The tests are ported to the vertical layout and the move behaviour (156 pass under Xcode).
+>   `swift test` needs full Xcode, not just the Command Line Tools.
+> - **Not updated:** `make mutate`'s probes still target upstream's source lines (at least one names
+>   the old horizontal hit-test), and it has not been run against this fork. `PLAN.md` and `CONTRIBUTING.md` still
+>   describe the bottom bar and the original I7.
+>
+> Everything else, including the licence, is upstream's. The rest of this README is upstream's text,
+> corrected where it no longer holds.
 
 ![The left-edge column: Start button on top, one row per window](docs/left-column.png)
 
@@ -51,8 +67,9 @@ identifier — so it survives the window closing, the app quitting, and a reboot
 across. Arriving on a new display puts the button at the *end* of that bar, so moving a window never
 reshuffles the bar you were looking at; going back restores the slot it had.
 
-**It gets out of the way.** The bar hides itself over fullscreen Spaces. Windows tall enough to sit
-underneath it are shortened by exactly the bar's height, once, so nothing is stuck behind it.
+**It gets out of the way.** The bar hides itself over fullscreen Spaces. A window that lands against
+the left edge of the display — zoomed, for instance — is moved to the right of the column, once, so
+nothing is stuck behind it.
 
 ---
 
@@ -107,7 +124,7 @@ make check     # release build + swift test + structural invariant checks
 make mutate    # inject 107 known defects, assert each is caught by a test
 ```
 
-126 tests, no simulator or app bundle needed. The Accessibility layer sits behind a `WindowSource`
+156 tests, no simulator or app bundle needed. The Accessibility layer sits behind a `WindowSource`
 protocol with a scriptable fake, so window creation, destruction, minimize, display moves, app
 termination and permission revocation are all driven deterministically in-process.
 
@@ -160,9 +177,11 @@ broke one.
 ## Known limitations
 
 - **macOS has no public API to reserve screen space.** Only the Dock can inset other apps'
-  `visibleFrame`. So a full-height window that would sit under the bar gets shortened instead. This
-  was verified three ways before settling on it, including against four shipping macOS bars — all of
-  which either float over windows or hide themselves.
+  `visibleFrame`. So a window that would sit under the column gets moved clear of it instead, after
+  the fact. Upstream verified this three ways before settling on it, including against four shipping
+  macOS bars — all of which either float over windows or hide themselves.
+- **Only windows against the left edge are moved.** A window you drag partway under the column stays
+  there, and an app that moves a window back after we move it is left alone after one attempt.
 - **Display identifiers are recycled by macOS.** After a display reconfiguration (unplugging a
   monitor, opening a laptop lid), a `CGDirectDisplayID` can be reassigned to a different physical
   screen, and per-display ordering can be inherited across that change. Documented in `PLAN.md`
