@@ -30,7 +30,7 @@ enum CoordinatorStatus: Equatable {
 ///
 /// **`observed` is therefore also the expiry**, and reading this type as "windows we have already
 /// handled" is the bug that shipped: an entry is a fact about one rect, and a window observed at a
-/// different one has left it behind. `shortenWindowsUnderTheBar` drops the entry there, which is
+/// different one has left it behind. `moveWindowsClearOfTheBar` drops the entry there, which is
 /// the only reason a re-zoom or a monitor being reconnected — both of which restore a rect this
 /// table has already seen — do not leave the window under the bar until the next relaunch.
 ///
@@ -39,7 +39,7 @@ enum CoordinatorStatus: Equatable {
 /// `CGWindowID` could (finding 94's keying question, one layer over), and the whole table dies with
 /// its app in finding 33's teardown.
 private struct ResizeAttempt: Equatable {
-    let height: Double
+    let target: Rect
     let observed: Rect
 }
 
@@ -987,12 +987,19 @@ final class WindowCoordinator {
         emit([.onScreenSnapshot(tags)])
         // After the emit, never before: the model must not wait on a synchronous AX write into
         // another process, and a write that hangs then costs a late bar rather than a stale one.
-        shortenWindowsUnderTheBar(listed, tags: tags, displays: displays)
+        moveWindowsClearOfTheBar(listed, tags: tags, displays: displays)
     }
 
     /// §11d / **I7 — the only place in this app that mutates another application's window with no
-    /// user action.** Read the invariant before changing anything here: *we shorten a full-height
-    /// window overlapping a bar, we never move it, and never more than once per external event.*
+    /// user action.** Read the invariant before changing anything here: *we move a window that sits
+    /// against the display's left edge clear of the left bar, and never anything else, and never more
+    /// than once per external event.*
+    ///
+    /// This is what makes a double-click zoom (or a drag to the left edge, or a left-half tile) leave
+    /// the bar visible: macOS fills the display's usable area, which does not know about the bar, so
+    /// the window arrives under it and is moved right afterwards. Its right edge stays where it was —
+    /// a zoomed window comes out exactly as wide as the room beside the bar — and a narrower window
+    /// is shifted right without being narrowed.
     ///
     /// Rides the existing debounced pass (finding 87's lesson: one pass, one debounce, and it
     /// inherits every trigger for free — `kAXWindowCreated`, `kAXWindowMoved`, `kAXWindowResized`,
@@ -1000,29 +1007,30 @@ final class WindowCoordinator {
     ///
     /// **Five gates, each a hazard rather than a nicety:**
     ///
-    /// 1. **The window's bottom edge already reaches the bar's own bottom edge** — zoomed or
-    ///    full-height. A window the user deliberately placed so it overlaps the bar by a few points
-    ///    is left alone; shoving that one is what makes this feature hated (§11d rule 2). Compared
-    ///    with `>=` and **no tolerance** on purpose: slack widens the set of windows we touch, and
-    ///    the failure mode of exactness is doing nothing.
+    /// 1. **The window's left edge is the bar's own left edge, to within 1 pt** — zoomed, tiled left,
+    ///    or dropped on the edge. A window the user deliberately placed so it overlaps the bar by a
+    ///    few points is left alone, and so is one hanging off the display's left side; shoving those
+    ///    is what makes this feature hated (§11d rule 2).
     /// 2. **The display has a bar** — a display with no panel has no strip, so nothing there is
     ///    ever touched.
     /// 3. **That display's active Space is not a fullscreen one.** §11d does not mention this and it
     ///    is not optional: a fullscreen window's bounds *are* the display's, so it passes gate 1,
     ///    and §3.3 hides the bar on exactly that display — we would cut a strip out of a fullscreen
     ///    video for a bar nobody can see.
-    /// 4. **Height only, downward only.** Nothing here writes `kAXPosition`; the seam has no call
-    ///    that could (`setWindowSize` is its whole write surface), so "never move it" is structural.
-    ///    The second comparison means a bar height that ever reached zero degrades to doing nothing
-    ///    rather than to growing a window.
+    /// 4. **Rightward only, `y` and height untouched.** The target keeps the window's top and height
+    ///    and puts its left edge at the bar's right edge; it is clamped to the display's right edge
+    ///    and skipped if less than 100 pt would be left, so it can never grow a window or push one
+    ///    off the display.
     /// 5. **One write per (target, observed geometry)** — `ResizeAttempt`, which is what makes the
     ///    loop terminate, and which expires as soon as the window is seen anywhere else. Both
     ///    halves are load-bearing: without the ledger we spin, without the expiry a window is
-    ///    shortened once per launch and never again (see the expiry itself, below).
+    ///    moved once per launch and never again (see the expiry itself, below). After a successful
+    ///    write the window's left edge is a bar-width away from gate 1's, so the trigger is false by
+    ///    itself; the ledger is for an app that answers by moving the window straight back.
     ///
     /// Windows with no AX element (Electron, §3.2) are absent from `app.windows` and cannot be
-    /// resized at all. Skipped silently: a log line for them would print on every pass forever.
-    private func shortenWindowsUnderTheBar(
+    /// moved at all. Skipped silently: a log line for them would print on every pass forever.
+    private func moveWindowsClearOfTheBar(
         _ listed: [ListedWindow], tags: [OnScreenTag], displays: [DisplayFrame]
     ) {
         let strips = source.barStrips
@@ -1042,10 +1050,10 @@ final class WindowCoordinator {
             // is never written to again. That is the reported bug — the window sits under the bar
             // until MyTaskbar is relaunched, because relaunching is what clears this table.
             //
-            // Termination is untouched, because the two shapes that need the guard both leave the
+            // Termination is untouched, because the shapes that need the guard both leave the
             // window *at* `observed`: an app that refuses outright never moves it, and an app that
-            // clamps settles on the geometry it chose (see `ResizeAttempt`). Only a window that has
-            // actually moved or been resized since drops its entry.
+            // puts it straight back settles on the geometry it chose (see `ResizeAttempt`). Only a
+            // window that has actually moved or been resized since drops its entry.
             //
             // Ahead of the display gates deliberately: a window parked on a bar-less display, or on
             // one showing a fullscreen Space, must still expire — otherwise coming back is exactly
@@ -1056,25 +1064,27 @@ final class WindowCoordinator {
             guard let displayID = onDisplay[w.wid], let strip = strips[displayID],
                   !fullscreenDisplays.contains(displayID), let display = bounds[displayID]
             else { continue }
-            // Both edges in `kCGWindowBounds`' **top-left** space (§3.2): a display's bottom edge is
-            // its `maxY` there, and the bar's two edges are that minus the strip's insets. The
-            // insets crossed the bottom-left/top-left boundary as scalar distances, which is the
-            // only way this comparison can be written without the sign error §3.2 warns about
-            // three times. Never subtract an `NSScreen` value from one of these.
-            let displayBottom = display.y + display.height
-            guard w.bounds.y + w.bounds.height >= displayBottom - strip.bottom else { continue }
-            let height = displayBottom - strip.top - w.bounds.y
-            guard height > 0, height < w.bounds.height else { continue }
-            let attempt = ResizeAttempt(height: height, observed: w.bounds)
+            // Both edges in `kCGWindowBounds`' space. x runs the same way as `NSScreen`'s, and the
+            // insets crossed over as distances from the display's left edge regardless.
+            let barLeft = display.x + strip.left
+            let barRight = display.x + strip.right
+            guard abs(w.bounds.x - barLeft) <= 1 else { continue }
+            let width = min(w.bounds.width, display.x + display.width - barRight)
+            guard width >= 100 else { continue }
+            let target = Rect(x: barRight, y: w.bounds.y, width: width, height: w.bounds.height)
+            guard target != w.bounds else { continue }
+            let attempt = ResizeAttempt(target: target, observed: w.bounds)
             guard app.resizeAttempts[element] != attempt else { continue }
             app.resizeAttempts[element] = attempt
             app.resizeEchoes.insert(element)
-            if let failure = source.setWindowSize(element, width: w.bounds.width, height: height) {
+            if let failure = source.setWindowFrame(
+                element, x: target.x, y: target.y, width: target.width, height: target.height)
+            {
                 // No write happened, so no echo is coming and the expectation would swallow a real
                 // one. Bounded by the ledger above: this logs once per geometry, never per pass.
                 app.resizeEchoes.remove(element)
                 log.notice(
-                    "auto-resize refused by pid \(w.pid, privacy: .public) wid \(w.wid, privacy: .public): \(String(describing: failure), privacy: .public) (§11d)"
+                    "auto-move refused by pid \(w.pid, privacy: .public) wid \(w.wid, privacy: .public): \(String(describing: failure), privacy: .public) (§11d)"
                 )
                 continue
             }
@@ -1082,7 +1092,7 @@ final class WindowCoordinator {
             // window per external geometry change — and it is the only way to tell after the fact
             // that we altered someone else's window, which is what I7 deserves.
             log.notice(
-                "auto-resize pid \(w.pid, privacy: .public) wid \(w.wid, privacy: .public): height \(Int(w.bounds.height), privacy: .public) -> \(Int(height), privacy: .public) (§11d)"
+                "auto-move pid \(w.pid, privacy: .public) wid \(w.wid, privacy: .public): x \(Int(w.bounds.x), privacy: .public) -> \(Int(target.x), privacy: .public), width \(Int(w.bounds.width), privacy: .public) -> \(Int(target.width), privacy: .public) (§11d)"
             )
         }
     }

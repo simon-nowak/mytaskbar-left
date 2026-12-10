@@ -946,38 +946,36 @@ final class WindowCoordinatorTests: XCTestCase {
         )
     }
 
-    // MARK: - 12 / §11d + I7 — shortening a window that would sit under the bar
+    // MARK: - 12 / §11d + I7 — moving a window that would sit under the bar
 
     /// **Every assertion in this section is on the writes we make into another process rather than
-    /// on the model, and that is not a lapse from this file's rule** — auto-resize changes no model
-    /// state whatsoever. `setWindowSize` *is* the whole observable behaviour, so it is what has to
+    /// on the model, and that is not a lapse from this file's rule** — auto-move changes no model
+    /// state whatsoever. `setWindowFrame` *is* the whole observable behaviour, so it is what has to
     /// be pinned. It is also the only feature here that acts on a window the user never touched, on
     /// our own schedule, which is why I7 exists and why each gate below has a test of its own.
     ///
-    /// The geometry is this machine's, measured: display 1 is 1920×1080 at the origin, and the bar
-    /// is 30 pt sitting on the display's bottom edge (`visibleFrame.minY - frame.minY == 0.0` on all
-    /// three displays). So a zoomed window is 1080 tall at y 0, and shortening it to the bar's top
-    /// edge means height 1050 with the origin untouched.
+    /// Display 1 is 1920×1080 at the origin, and the bar is a 240 pt column on its left edge. So a
+    /// zoomed window is 1920 wide at x 0, and moving it clear of the bar means x 240 and width 1680,
+    /// which keeps its right edge on the display's.
     private func zoomedWindowUnderTheBar(
-        _ fake: FakeWindowSource, height: Double = 1080
+        _ fake: FakeWindowSource, x: Double = 0
     ) -> ElementRef {
-        fake.barStrips = [1: BarStrip(bottom: 0, top: 30)]
+        fake.barStrips = [1: BarStrip(left: 0, right: 240)]
         fake.addApp(101)
         let element = fake.addWindow(pid: 101, wid: 100, title: "Doc")
         fake.onScreen = [
-            ListedWindow(wid: 100, pid: 101, bounds: Rect(x: 0, y: 0, width: 1920, height: height))
+            ListedWindow(wid: 100, pid: 101, bounds: Rect(x: x, y: 0, width: 1920, height: 1080))
         ]
         return element
     }
 
-    /// §11d rule 2's positive case, and I7's "shorten, never move" as an assertion on the world
-    /// rather than on our intent: the height changes, the origin does not, and the width is carried
-    /// through untouched. Repositioning is far more disorienting than shortening, and the seam has
-    /// no call that could do it.
+    /// §11d rule 2's positive case, as an assertion on the world rather than on our intent: the left
+    /// edge goes to the bar's right edge, the right edge stays where it was, and the top and height
+    /// are untouched.
     ///
     /// The second listed window is §3.2's Electron case — in `CGWindowList`, no AX element, so it
-    /// cannot be resized at all. It must be skipped silently rather than logged per pass.
-    func testAWindowAtTheDisplayBottomIsShortenedToTheBarsTopEdgeAndNeverMoved() {
+    /// cannot be moved at all. It must be skipped silently rather than logged per pass.
+    func testAZoomedWindowIsMovedClearOfTheBarAndKeepsItsRightEdge() {
         let fake = FakeWindowSource()
         _ = zoomedWindowUnderTheBar(fake)
         fake.onScreen.append(
@@ -986,36 +984,54 @@ final class WindowCoordinatorTests: XCTestCase {
 
         let coordinator = started(fake)
 
-        XCTAssertEqual(fake.sizeWrites.count, 1, "one window is resizable; the element-less one is skipped")
-        XCTAssertNotNil(coordinator.model.windows[100], "and resizing a window is not a model event at all")
-        XCTAssertEqual(fake.sizeWrites.first?.height, 1050, "the bottom edge goes to the bar's top edge")
-        XCTAssertEqual(fake.sizeWrites.first?.width, 1920, "width travels through unchanged")
+        XCTAssertEqual(fake.frameWrites.count, 1, "one window is movable; the element-less one is skipped")
+        XCTAssertNotNil(coordinator.model.windows[100], "and moving a window is not a model event at all")
+        XCTAssertEqual(fake.frameWrites.first?.x, 240, "the left edge goes to the bar's right edge")
+        XCTAssertEqual(fake.frameWrites.first?.width, 1680, "so the right edge stays on the display's")
         XCTAssertEqual(
-            fake.onScreen.first?.bounds, Rect(x: 0, y: 0, width: 1920, height: 1050),
-            "the origin is untouched: I7 shortens, it never moves (and the seam cannot move)"
+            fake.onScreen.first?.bounds, Rect(x: 240, y: 0, width: 1680, height: 1080),
+            "top and height are untouched"
         )
     }
 
     /// **§11d rule 2's whole point, and the line between "Windows-like" and "fights the user".** A
-    /// window whose bottom edge stops 4 pt above the display's bottom edge overlaps the 30 pt bar by
-    /// 26 pt — and the user put it there. Shoving that one is what makes this feature hated.
+    /// window whose left edge stops 100 pt in from the display's edge overlaps the 240 pt bar by
+    /// 140 pt — and the user put it there. Shoving that one is what makes this feature hated.
     func testAWindowTheUserPlacedOverTheBarIsLeftAlone() {
         let fake = FakeWindowSource()
-        _ = zoomedWindowUnderTheBar(fake, height: 1076)
+        _ = zoomedWindowUnderTheBar(fake, x: 100)
 
         let coordinator = started(fake)
         XCTAssertEqual(coordinator.status, .running)
 
         XCTAssertTrue(
-            fake.sizeWrites.isEmpty,
-            "only a window that already reaches the bottom may be shortened (§11d rule 2)"
+            fake.frameWrites.isEmpty,
+            "only a window that already sits against the display's left edge may be moved (§11d rule 2)"
         )
-        XCTAssertEqual(fake.onScreen.first?.bounds.height, 1076, "and its geometry is untouched")
+        XCTAssertEqual(fake.onScreen.first?.bounds.x, 100, "and its geometry is untouched")
+    }
+
+    /// A window narrower than the room beside the bar is shifted right and keeps its width: only a
+    /// window that would otherwise run off the display's right edge is narrowed.
+    func testANarrowWindowAgainstTheEdgeIsShiftedWithoutBeingNarrowed() {
+        let fake = FakeWindowSource()
+        _ = zoomedWindowUnderTheBar(fake)
+        fake.onScreen = [
+            ListedWindow(wid: 100, pid: 101, bounds: Rect(x: 0, y: 50, width: 800, height: 600))
+        ]
+
+        _ = started(fake)
+
+        XCTAssertEqual(fake.frameWrites.count, 1)
+        XCTAssertEqual(
+            fake.onScreen.first?.bounds, Rect(x: 240, y: 50, width: 800, height: 600),
+            "moved right of the bar, with its top, width and height untouched"
+        )
     }
 
     /// The gate keys on **the window's own display**, not on "a bar exists somewhere". The control
     /// half is what makes that distinguishable: move the bar onto the window's display and the very
-    /// same window is shortened.
+    /// same window is moved.
     func testAWindowOnADisplayWithNoBarIsNeverTouched() {
         let fake = FakeWindowSource()
         fake.displays = [
@@ -1023,21 +1039,21 @@ final class WindowCoordinatorTests: XCTestCase {
             DisplayFrame(id: 2, bounds: Rect(x: 1920, y: 0, width: 1920, height: 1080)),
         ]
         _ = zoomedWindowUnderTheBar(fake)
-        fake.barStrips = [2: BarStrip(bottom: 0, top: 30)]
+        fake.barStrips = [2: BarStrip(left: 0, right: 240)]
 
         let coordinator = started(fake)
-        XCTAssertTrue(fake.sizeWrites.isEmpty, "display 1 has no bar, so nothing on it may be touched")
+        XCTAssertTrue(fake.frameWrites.isEmpty, "display 1 has no bar, so nothing on it may be touched")
         XCTAssertEqual(coordinator.status, .running)
 
-        fake.barStrips = [1: BarStrip(bottom: 0, top: 30)]
+        fake.barStrips = [1: BarStrip(left: 0, right: 240)]
         fake.send(.activeSpaceChanged)
         fake.drain()
-        XCTAssertEqual(fake.sizeWrites.count, 1, "the same window, now under a bar, is shortened")
+        XCTAssertEqual(fake.frameWrites.count, 1, "the same window, now under a bar, is moved")
     }
 
     /// **Not in §11d, and not optional.** A fullscreen window's bounds *are* the display's, so it
-    /// passes the full-height gate — and §3.3 hides the bar on exactly the display whose active
-    /// Space is fullscreen. Without this gate we would cut 30 pt out of a fullscreen video for a bar
+    /// passes the left-edge gate — and §3.3 hides the bar on exactly the display whose active
+    /// Space is fullscreen. Without this gate we would cut 240 pt out of a fullscreen video for a bar
     /// nobody can see.
     func testAWindowOnADisplayShowingAFullscreenSpaceIsNeverTouched() {
         let fake = FakeWindowSource()
@@ -1045,13 +1061,13 @@ final class WindowCoordinatorTests: XCTestCase {
         fake.fullscreen = [1]
 
         let coordinator = started(fake)
-        XCTAssertTrue(fake.sizeWrites.isEmpty, "the bar is hidden there, so there is nothing to make room for")
+        XCTAssertTrue(fake.frameWrites.isEmpty, "the bar is hidden there, so there is nothing to make room for")
         XCTAssertEqual(coordinator.fullscreenDisplays, [1])
 
         fake.fullscreen = []
         fake.send(.activeSpaceChanged)
         fake.drain()
-        XCTAssertEqual(fake.sizeWrites.count, 1, "and when the bar is back, the window is shortened")
+        XCTAssertEqual(fake.frameWrites.count, 1, "and when the bar is back, the window is moved")
     }
 
     /// I1's corollary — *a nil from the world is never guessed* — applied to geometry. A window whose
@@ -1059,14 +1075,14 @@ final class WindowCoordinatorTests: XCTestCase {
     /// it, which is exactly the state modelled here: no bounds, therefore neither "overlapping" nor
     /// "not overlapping", therefore skipped. The window keeps its model entry (I1) — a failed
     /// geometry read may not cost it a thing.
-    func testAWindowWhoseBoundsCannotBeReadIsNeitherResizedNorLostFromTheModel() {
+    func testAWindowWhoseBoundsCannotBeReadIsNeitherMovedNorLostFromTheModel() {
         let fake = FakeWindowSource()
         _ = zoomedWindowUnderTheBar(fake)
         fake.onScreen = []
 
         let coordinator = started(fake)
 
-        XCTAssertTrue(fake.sizeWrites.isEmpty, "a window with no readable geometry must not be guessed at")
+        XCTAssertTrue(fake.frameWrites.isEmpty, "a window with no readable geometry must not be guessed at")
         XCTAssertNotNil(coordinator.model.windows[100], "and absence from the on-screen list removes nothing (I1)")
     }
 
@@ -1075,8 +1091,8 @@ final class WindowCoordinatorTests: XCTestCase {
     /// one-shot, so one external event costs one write and one pass.
     ///
     /// **What this test deliberately also pins, and why:** for a well-behaved app the *write* count
-    /// stays at one even with the suppression deleted — the window's bottom edge now sits at the
-    /// bar's top, so the trigger is arithmetically false on the second pass. A test that asserted
+    /// stays at one even with the suppression deleted — the window's left edge now sits at the
+    /// bar's right edge, so the trigger is arithmetically false on the second pass. A test that asserted
     /// only the write count would therefore pass against a deleted guard, which is exactly the
     /// no-op class this codebase has shipped twice (findings 90 and 94). The pass count is what
     /// makes the suppression observable at all; the loop itself needs the test below.
@@ -1087,7 +1103,7 @@ final class WindowCoordinatorTests: XCTestCase {
         let coordinator = started(fake)
         XCTAssertEqual(coordinator.status, .running)
 
-        XCTAssertEqual(fake.sizeWrites.count, 1)
+        XCTAssertEqual(fake.frameWrites.count, 1)
         XCTAssertEqual(fake.onScreenReads, 1, "our own echo must not cost the pass that made the write")
 
         // One-shot, not a permanent mute. This also proves rule 3's registration: the fake delivers
@@ -1099,17 +1115,15 @@ final class WindowCoordinatorTests: XCTestCase {
         )
         fake.drain()
         XCTAssertEqual(fake.onScreenReads, 2, "a resize that is not ours must reach the pass")
-        XCTAssertEqual(fake.sizeWrites.count, 1, "and the shortened window no longer qualifies")
+        XCTAssertEqual(fake.frameWrites.count, 1, "and the moved window no longer qualifies")
     }
 
-    /// **The write loop, and the only shape it actually has.** §11d rule 1 says to record the frame
-    /// we set and ignore the echo "when it matches", and an app is free to answer a size write with
-    /// something else: iTerm2 — the app in the user's original complaint — rounds a window's height
-    /// to whole character cells. Its window still reaches below the bar after our write, so the next
-    /// pass computes the same target and writes again, and the app rounds again: MyTaskbar spinning
+    /// **The write loop, and the only shape it actually has.** An app is free to answer a frame write
+    /// by putting the window straight back — a window manager that re-zooms, or an app with its own
+    /// idea of where a window belongs. Its window then still sits against the bar, the next pass
+    /// computes the same target and writes again, and the app reverts again: MyTaskbar spinning
     /// forever writing into another process, in the project whose one surviving design principle is
-    /// having no background cost. Comparing frames makes it worse — a clamped answer never matches,
-    /// so nothing would ever be suppressed.
+    /// having no background cost.
     ///
     /// `ResizeAttempt` is the guard that terminates: one write per (target, observed geometry). Two
     /// echoes per write, because AX promises no number and a guard that only holds for exactly one
@@ -1117,27 +1131,25 @@ final class WindowCoordinatorTests: XCTestCase {
     ///
     /// Delete that ledger check and this test does not fail politely: the fake's scheduler never
     /// settles, which is what its `drain` precondition exists to catch (I2).
-    func testAnAppThatClampsOurResizeIsWrittenToABoundedNumberOfTimes() {
+    func testAnAppThatPutsTheWindowBackIsWrittenToABoundedNumberOfTimes() {
         let fake = FakeWindowSource()
         _ = zoomedWindowUnderTheBar(fake)
-        // Asked 1050, answers 1088 — rounded up to the next 64, and still below the bar's bottom.
-        fake.resizeClamp = { ($0 / 64).rounded(.up) * 64 }
+        fake.revertsFrameWrites = true
         fake.resizeEchoCount = 2
 
         let coordinator = started(fake)
         XCTAssertNotNil(coordinator.model.windows[100], "the argument with the app costs the window nothing (I1)")
 
         XCTAssertEqual(
-            fake.sizeWrites.count, 2,
-            "once for the geometry we saw, once for the geometry the app chose, then never again"
+            fake.frameWrites.count, 1,
+            "once for the geometry we saw, then never again while the window sits at it"
         )
-        XCTAssertEqual(fake.onScreen.first?.bounds.height, 1088, "the app wins the argument and we stop having it")
-        XCTAssertEqual(fake.onScreen.first?.bounds.y, 0, "and it is still never moved")
+        XCTAssertEqual(fake.onScreen.first?.bounds.x, 0, "the app wins the argument and we stop having it")
     }
 
     /// An app that refuses the write outright is asked exactly once, so a window that can never be
-    /// shortened does not cost an AX round trip per pass for the rest of the session.
-    func testAnAppThatRefusesTheResizeIsAskedOnceAndNotOnEveryPass() {
+    /// moved does not cost an AX round trip per pass for the rest of the session.
+    func testAnAppThatRefusesTheMoveIsAskedOnceAndNotOnEveryPass() {
         let fake = FakeWindowSource()
         _ = zoomedWindowUnderTheBar(fake)
         fake.resizeFailure = .unknown
@@ -1149,8 +1161,8 @@ final class WindowCoordinatorTests: XCTestCase {
         fake.drain()
 
         XCTAssertEqual(fake.onScreenReads, 3, "three passes ran")
-        XCTAssertEqual(fake.sizeWrites.count, 1, "and the refused window was asked on the first one only")
-        XCTAssertNotNil(coordinator.model.windows[100], "a refused resize costs the window nothing (I1)")
+        XCTAssertEqual(fake.frameWrites.count, 1, "and the refused window was asked on the first one only")
+        XCTAssertNotNil(coordinator.model.windows[100], "a refused move costs the window nothing (I1)")
     }
 
     /// **The reported bug: "I have to restart the taskbar to get my window out from under the
@@ -1166,13 +1178,13 @@ final class WindowCoordinatorTests: XCTestCase {
     /// distinguishes "the window has moved on" from the two shapes the ledger genuinely guards, both
     /// of which leave the window sitting at `observed` — the refusing app above, and the clamping
     /// app in the test before it. Neither loosens here; this test only asserts the third case.
-    func testAWindowReturningToAGeometryWeAlreadyShortenedIsShortenedAgain() {
+    func testAWindowReturningToAGeometryWeAlreadyMovedIsMovedAgain() {
         let fake = FakeWindowSource()
         let element = zoomedWindowUnderTheBar(fake)
 
         let coordinator = started(fake)
-        XCTAssertEqual(fake.sizeWrites.count, 1, "zoomed, so it is shortened once to begin with")
-        XCTAssertEqual(fake.onScreen.first?.bounds.height, 1050)
+        XCTAssertEqual(fake.frameWrites.count, 1, "zoomed, so it is moved once to begin with")
+        XCTAssertEqual(fake.onScreen.first?.bounds.x, 240)
 
         // The user un-zooms: a rect that reaches nowhere near the bar.
         fake.onScreen = [
@@ -1180,7 +1192,7 @@ final class WindowCoordinatorTests: XCTestCase {
         ]
         XCTAssertTrue(fake.deliverFromWindow(kAXWindowResizedNotification, element))
         fake.drain()
-        XCTAssertEqual(fake.sizeWrites.count, 1, "a window nowhere near the bar is not touched")
+        XCTAssertEqual(fake.frameWrites.count, 1, "a window nowhere near the bar is not touched")
 
         // And zooms again — the identical rect, which is the whole point.
         fake.onScreen = [
@@ -1190,11 +1202,11 @@ final class WindowCoordinatorTests: XCTestCase {
         fake.drain()
 
         XCTAssertEqual(
-            fake.sizeWrites.count, 2,
-            "the ledger entry expired when the window moved: the re-zoomed window is shortened again"
+            fake.frameWrites.count, 2,
+            "the ledger entry expired when the window moved: the re-zoomed window is moved again"
         )
-        XCTAssertEqual(fake.sizeWrites.last?.height, 1050, "to the bar's top edge, as before")
-        XCTAssertEqual(fake.onScreen.first?.bounds.y, 0, "and still never moved (I7)")
+        XCTAssertEqual(fake.frameWrites.last?.x, 240, "to the bar's right edge, as before")
+        XCTAssertEqual(fake.onScreen.first?.bounds.y, 0, "and its top is still untouched (I7)")
         XCTAssertNotNil(coordinator.model.windows[100])
     }
 
@@ -1211,15 +1223,15 @@ final class WindowCoordinatorTests: XCTestCase {
     /// "restart the taskbar" symptom by a second route.
     func testAWindowWindowServerRelocatesLateAfterADisplayChangeIsStillMadeRoomFor() {
         let fake = FakeWindowSource()
-        fake.barStrips = [1: BarStrip(bottom: 0, top: 30)]
+        fake.barStrips = [1: BarStrip(left: 0, right: 240)]
         fake.addApp(101)
         fake.addWindow(pid: 101, wid: 100, title: "Doc")
         fake.onScreen = [
-            ListedWindow(wid: 100, pid: 101, bounds: Rect(x: 0, y: 0, width: 800, height: 600))
+            ListedWindow(wid: 100, pid: 101, bounds: Rect(x: 200, y: 100, width: 800, height: 600))
         ]
 
         let coordinator = started(fake)
-        XCTAssertTrue(fake.sizeWrites.isEmpty, "nothing reaches the bar to begin with")
+        XCTAssertTrue(fake.frameWrites.isEmpty, "nothing reaches the bar to begin with")
 
         fake.send(.screenParametersChanged)
         // WindowServer finishes moving windows half a second in: after the debounced pass, before
@@ -1232,10 +1244,10 @@ final class WindowCoordinatorTests: XCTestCase {
         fake.drain()
 
         XCTAssertEqual(
-            fake.sizeWrites.count, 1,
+            fake.frameWrites.count, 1,
             "the late pass finds the window WindowServer had not moved yet when the first pass ran"
         )
-        XCTAssertEqual(fake.sizeWrites.first?.height, 1050, "shortened to the bar's top edge")
+        XCTAssertEqual(fake.frameWrites.first?.x, 240, "moved to the bar's right edge")
         XCTAssertNotNil(coordinator.model.windows[100])
     }
 

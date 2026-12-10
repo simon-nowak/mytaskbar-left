@@ -92,15 +92,15 @@ final class FakeWindowSource: WindowSource {
 
     // MARK: §11d / I7 — the write into another process
 
-    /// Every `kAXSize` write **attempted**, in order — a refused one counts, because the thing I7
-    /// bounds is the round trip into another process, not its success. Auto-resize changes no model
+    /// Every frame write **attempted**, in order — a refused one counts, because the thing I7
+    /// bounds is the round trip into another process, not its success. Auto-move changes no model
     /// state at all, so this list *is* the feature's observable behaviour and every §11d assertion
     /// is made against it.
-    private(set) var sizeWrites: [(element: ElementRef, width: Double, height: Double)] = []
-    /// What the app does with the height we asked for. Nil is a well-behaved app: it ends up exactly
-    /// the size requested. A clamp models an app that answers with something else — iTerm2 rounds a
-    /// window's height to whole character cells — which is the only shape the resize loop has.
-    var resizeClamp: ((Double) -> Double)?
+    private(set) var frameWrites: [(element: ElementRef, x: Double, y: Double, width: Double, height: Double)] = []
+    /// Nil is a well-behaved app: it ends up exactly where it was asked to be. True models an app
+    /// that answers our write by putting the window straight back where it was — the only shape the
+    /// write loop has.
+    var revertsFrameWrites = false
     var resizeFailure: AXFailure?
     /// How many `kAXWindowResized` notifications one write delivers. AX guarantees no number, and a
     /// guard that only holds for exactly one is not a guard.
@@ -319,17 +319,16 @@ final class FakeWindowSource: WindowSource {
     /// The echo is **scheduled, never delivered synchronously**, because a real observer delivers on
     /// the run loop after the write returns. Delivering it inline would re-enter the coordinator in
     /// the middle of the pass that made the write and would test a situation that cannot happen.
-    func setWindowSize(_ element: ElementRef, width: Double, height: Double) -> AXFailure? {
-        sizeWrites.append((element: element, width: width, height: height))
+    func setWindowFrame(_ element: ElementRef, x: Double, y: Double, width: Double, height: Double)
+        -> AXFailure?
+    {
+        frameWrites.append((element: element, x: x, y: y, width: width, height: height))
         if let failure = resizeFailure { return failure }
-        let applied = resizeClamp?(height) ?? height
-        if let wid = wids[element], let index = onScreen.firstIndex(where: { $0.wid == wid }) {
+        if !revertsFrameWrites,
+           let wid = wids[element], let index = onScreen.firstIndex(where: { $0.wid == wid }) {
             let old = onScreen[index]
             onScreen[index] = ListedWindow(
-                wid: old.wid, pid: old.pid,
-                // Origin untouched: I7 says shorten, never move, and a fake that moved the window
-                // itself would make that assertion vacuous.
-                bounds: Rect(x: old.bounds.x, y: old.bounds.y, width: width, height: applied)
+                wid: old.wid, pid: old.pid, bounds: Rect(x: x, y: y, width: width, height: height)
             )
         }
         // The element cannot be captured by a `@Sendable` closure (it holds a CF handle), so the

@@ -107,10 +107,21 @@ final class BarPanel: NSPanel {
     }
 }
 
-/// §11d / I7: the auto-resize pass shortens a full-height window that overlaps a *bottom* bar, and
-/// it only ever changes a window's height, never its position. A column on the left edge would
-/// need the window's origin moved as well, which I7 deliberately rules out, so no display reports
-/// a strip and the pass finds nothing to do. Maximized windows therefore sit under the column;
-/// they are never touched.
+/// §11d / I7: where each display's bar sits, as distances right from that display's left edge, for
+/// the one thing that needs to know — the pass that moves a window clear of the bar after a
+/// zoom. A display with no panel has no entry.
+///
+/// Lives next to `frame(for:)` deliberately: these two must agree about where the bar is, and
+/// they cannot drift while they are a few lines apart.
 @MainActor
-func barStripInsets() -> [DisplayNumber: BarStrip] { [:] }
+func barStripInsets() -> [DisplayNumber: BarStrip] {
+    var strips: [DisplayNumber: BarStrip] = [:]
+    for screen in NSScreen.screens {
+        guard let id = screen.barDisplayID else { continue }
+        let bar = BarPanel.frame(for: screen)
+        strips[id] = BarStrip(
+            left: bar.minX - screen.frame.minX, right: bar.maxX - screen.frame.minX
+        )
+    }
+    return strips
+}

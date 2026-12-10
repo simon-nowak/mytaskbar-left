@@ -28,17 +28,18 @@ struct DisplayFrame: Equatable {
     let bounds: Rect
 }
 
-/// §11d / I7: one display's bar, as **distances up from that display's bottom edge**. Computed by
-/// `barStripInsets()`, which is where the reason it is not a rectangle is written down.
+/// §11d / I7: one display's bar, as **distances right from that display's left edge**. Computed by
+/// `barStripInsets()`. A distance rather than a rectangle, so no origin can be got wrong; x runs the
+/// same way in `NSScreen` space and in `kCGWindowBounds` space, so unlike a vertical bar there is no
+/// flip to be careful about.
 ///
 /// A display with no bar has no entry at all — that absence is one of I7's gates, so it must be
 /// expressible.
 struct BarStrip: Equatable {
-    /// The bar's bottom edge. Zero unless something below the bar reserves space (a bottom-edge
-    /// Dock); measured 0.0 on all three displays of this machine.
-    let bottom: Double
-    /// The bar's top edge — where the bottom edge of a shortened window is put.
-    let top: Double
+    /// The bar's left edge. Zero unless something to its left reserves space (a left-edge Dock).
+    let left: Double
+    /// The bar's right edge — where the left edge of a window moved clear of the bar is put.
+    let right: Double
 }
 
 /// F7 as corrected by finding 14: `layer == 0`, `wid != 0`, and a size floor.

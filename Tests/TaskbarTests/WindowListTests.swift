@@ -101,11 +101,19 @@ final class WindowListTests: XCTestCase {
         XCTAssertEqual(fullscreenSpaceDisplays([0, 999_999]), [])
     }
 
-    /// The bar is a column on the left edge, and I7 only ever shortens a window — it never moves
-    /// one — so no display reports a strip and the auto-resize pass has nothing to act on.
+    /// §11d / I7's one coordinate conversion, against the real `NSScreen`: each inset is a
+    /// **non-negative distance right from its display's left edge**, and the gap between them is
+    /// exactly the bar's width. A negative or swapped value here is the shape that would have a window
+    /// moved to the wrong edge.
     @MainActor
-    func testALeftEdgeBarReportsNoStripsSoNoWindowIsEverResized() {
-        XCTAssertTrue(barStripInsets().isEmpty)
+    func testTheBarStripIsTheBarsWidthRightOfEachDisplaysLeftEdge() {
+        for (id, strip) in barStripInsets() {
+            XCTAssertGreaterThanOrEqual(strip.left, 0, "display \(id): the bar cannot sit left of its display")
+            XCTAssertEqual(
+                strip.right - strip.left, Double(BarLayout.width), accuracy: 0.001,
+                "display \(id): the strip must be exactly the bar, in the same space as the bar"
+            )
+        }
     }
 
     /// The column is a fixed width, starts no further in than a small Dock reservation, and spans

@@ -102,15 +102,14 @@ protocol WindowSource: AnyObject {
 
     // MARK: Element writes — §11d / I7, and this is the whole surface
 
-    /// `kAXSize`. **The only call on this seam that mutates another application's window without a
-    /// user action, and there is deliberately no companion that could move one:** I7 says we
-    /// shorten a full-height window overlapping a bar and never reposition it, and with no
-    /// `kAXPosition` setter here that half of the invariant is structural rather than remembered.
-    /// Do not add one.
-    ///
-    /// Width travels with height because AX takes the size as one value, so the caller passes the
-    /// width it just read back unchanged. Nil is success.
-    func setWindowSize(_ element: ElementRef, width: Double, height: Double) -> AXFailure?
+    /// `kAXSize` then `kAXPosition`. **The only call on this seam that mutates another
+    /// application's window without a user action.** I7 says we move a window that sits against
+    /// the display's left edge clear of the left bar, and never anything else: the caller passes the
+    /// whole frame, keeps `y` and the height as read, and never writes a window that is not at the
+    /// bar's edge. Size is written first so the window never extends past the display mid-write.
+    /// Nil is success; a failed size write skips the position write.
+    func setWindowFrame(_ element: ElementRef, x: Double, y: Double, width: Double, height: Double)
+        -> AXFailure?
 
     // MARK: Window list and displays
 
@@ -486,11 +485,18 @@ final class RealWindowSource: NSObject, WindowSource {
     /// it can only mean the process is out of memory — so it maps to `.unknown`, i.e. "the write
     /// did not happen, try again on some later event", which is the safe direction here: the
     /// caller's ledger then re-attempts once, and never in a loop.
-    func setWindowSize(_ element: ElementRef, width: Double, height: Double) -> AXFailure? {
+    func setWindowFrame(_ element: ElementRef, x: Double, y: Double, width: Double, height: Double)
+        -> AXFailure?
+    {
         guard let element = element.ax else { return .gone }
         var size = CGSize(width: width, height: height)
-        guard let value = AXValueCreate(.cgSize, &size) else { return .unknown }
-        guard case .failure(let failure) = axSet(element, kAXSizeAttribute, value) else { return nil }
+        var origin = CGPoint(x: x, y: y)
+        guard let sizeValue = AXValueCreate(.cgSize, &size),
+              let originValue = AXValueCreate(.cgPoint, &origin)
+        else { return .unknown }
+        if case .failure(let failure) = axSet(element, kAXSizeAttribute, sizeValue) { return failure }
+        guard case .failure(let failure) = axSet(element, kAXPositionAttribute, originValue)
+        else { return nil }
         return failure
     }
 
